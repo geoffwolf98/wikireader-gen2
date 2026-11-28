@@ -23,6 +23,7 @@
 #define OPT_NOPICS  8	/* A.opts: the Pictures switch is off (ZWSTATE byte 14) */
 #define PIC_CACHE   8	/* pictures' bitmaps kept in memory */
 static void pcache_clear(void);
+static void tcache_clear(void);
 #define KB_ROW_H    28	/* three rows like the original firmware's keyboard */
 #define KB_H        (3 * KB_ROW_H)
 #define KB_Y        (SCREEN_H - KB_H)
@@ -47,7 +48,7 @@ static void pcache_clear(void);
 #define CALC_MAX    60	/* calculator expression length */
 #define POWER_OFF_MS (5u * 60u * 1000u)
 
-enum screen { S_MESSAGE, S_SEARCH, S_ARTICLE, S_HISTORY, S_LIBRARY, S_SECTIONS, S_CALC };
+enum screen { S_MESSAGE, S_SEARCH, S_ARTICLE, S_HISTORY, S_LIBRARY, S_SECTIONS, S_CALC, S_MAP };
 
 typedef struct hist_item {
 	uint32_t entry;
@@ -67,11 +68,12 @@ typedef struct fav_item {
 } fav_item_t;
 
 /* one step of "where you came from" */
-enum { BI_ARTICLE, BI_SEARCH, BI_HISTORY };
+enum { BI_ARTICLE, BI_SEARCH, BI_HISTORY, BI_MAP };
 typedef struct back_item {
 	uint8_t kind;
-	uint32_t entry;		/* BI_ARTICLE */
+	uint32_t entry;		/* BI_ARTICLE; BI_MAP: the level */
 	int32_t scroll;
+	int32_t mx, my;		/* BI_MAP: the centre */
 } back_item_t;
 
 static struct app {
@@ -142,9 +144,20 @@ static struct app {
 	/* library list */
 	int lib_top;
 
+	/* map view (NAME.MAP): drag to move, tap to zoom in, RANDOM out */
+	int map_lv;		/* level (map.h): 0 the widest, nlev - 1 the closest */
+	int32_t map_x, map_y;	/* world pixels at that level: the screen centre */
+	int32_t map_x0, map_y0;	/* ... at touch down */
+	int32_t mvx, mvy;	/* momentum, 1/16 px per 20 ms step */
+	int map_mark;		/* the place the map was opened for: a cross */
+	int32_t mark_x, mark_y;	/* ... in world pixels at the closest level */
+	int map_pending;	/* tiles left unread while moving */
+	int map_flash;		/* a tap at MAX: the label flashes */
+	uint32_t map_flash_ms;
+
 	/* touch */
 	int touching, dragging;
-	int tx0, ty0, tx, ty, ty_prev;
+	int tx0, ty0, tx, ty, ty_prev, tx_prev;
 	uint32_t t_prev, t_last;
 	int32_t scroll0;
 	int list_acc;
@@ -722,7 +735,7 @@ static void save_state(void)
 		/* in the calculator: the screen under it (it reopens there,
 		 * so RANDOM still goes back to the article after power off) */
 		int scr = A.screen == S_CALC ? A.calc_ret : A.screen;
-		buf[13] = (uint8_t)(scr == S_ARTICLE ? S_ARTICLE : S_SEARCH);
+		buf[13] = (uint8_t)(scr == S_ARTICLE || (scr == S_MAP && A.have_article) ? S_ARTICLE : S_SEARCH);
 	}
 	buf[14] = (uint8_t)(A.opts | 0x80);	/* switches; 0x80: set */
 	buf[15] = (uint8_t)(A.htab ? 0x81 : 0x80);	/* HISTORY list tab; 0x80: set */
@@ -800,6 +813,7 @@ static int open_library(int i)
 	}
 	A.have_lib = 1;
 	pcache_clear();
+	tcache_clear();
 	/* first use of a card: map every chunk now, with a progress bar,
 	 * so later reads never stall on it */
 	for (c = 0; c < A.lib.nchunks; ++c) {
@@ -956,6 +970,11 @@ static void push_current(void)
 		break;
 	case S_HISTORY:
 		push_back(BI_HISTORY, 0, A.hist_top);
+		break;
+	case S_MAP:
+		push_back(BI_MAP, (uint32_t)A.map_lv, 0);
+		A.back[A.nback - 1].mx = A.map_x;
+		A.back[A.nback - 1].my = A.map_y;
 		break;
 	}
 }
@@ -1205,6 +1224,13 @@ static void go_back(void)
 		A.screen = S_HISTORY;
 		A.hist_top = A.back[A.nback].scroll < hlist_count() ? A.back[A.nback].scroll : 0;
 		break;
+	case BI_MAP:
+		A.map_lv = (int)A.back[A.nback].entry;
+		A.map_x = A.back[A.nback].mx;
+		A.map_y = A.back[A.nback].my;
+		A.mvx = A.mvy = 0;
+		A.screen = S_MAP;
+		break;
 	}
 }
 
@@ -1341,6 +1367,30 @@ static void show_history(void)
 	A.need_draw = 1;
 }
 
+static void map_enter(uint32_t z, int32_t x, int32_t y, int mark);
+
+/* "Z/X/Y" (a zwmap: link) -> numbers; 0 if malformed */
+static int parse_map_link(const char *s, uint32_t *z, int32_t *x, int32_t *y)
+{
+	uint32_t v[3];
+	int i;
+	for (i = 0; i < 3; ++i) {
+		uint32_t n = 0;
+		int digits = 0;
+		while (*s >= '0' && *s <= '9' && digits < 10) {
+			n = n * 10 + (uint32_t)(*s++ - '0');
+			digits++;
+		}
+		if (!digits || (i < 2 && *s++ != '/'))
+			return 0;
+		v[i] = n;
+	}
+	*z = v[0];
+	*x = (int32_t)v[1];
+	*y = (int32_t)v[2];
+	return 1;
+}
+
 static void open_link(int link)
 {
 	char ns;
@@ -1352,6 +1402,13 @@ static void open_link(int link)
 		return;
 	strncpy(sect, doc_link_section(&A.doc, (uint32_t)link), sizeof(sect) - 1);
 	sect[sizeof(sect) - 1] = 0;
+	if (ns == '@') {
+		uint32_t z;
+		int32_t x, y;
+		if (parse_map_link(url, &z, &x, &y))
+			map_enter(z, x, y, 1);
+		return;
+	}
 	if (!ns) {
 		/* "#History" within this page: go there (Back returns), or
 		 * stay put when there is no such heading */
@@ -3180,6 +3237,294 @@ static void draw_message(void)
 		text_centre(SCREEN_W / 2, SCREEN_H - 10, FONT_SMALL, "tap to continue", BLACK);
 }
 
+/* ------------------------------------------------------------------ */
+/* map view */
+
+#define TILE_CACHE 24		/* 8 KB each: the screen needs at most 4 */
+static struct {
+	uint32_t lv, tx, ty, use;
+	int8_t state;		/* 0 empty, 1 white tile, 2 bits, 3 outside the map */
+	uint8_t *bits;
+} tcache[TILE_CACHE];
+static uint32_t tcache_clock;
+static const uint8_t map_pending_tile[1], map_outside_tile[1];
+#define TILE_PENDING map_pending_tile
+#define TILE_OUTSIDE map_outside_tile
+
+static void tcache_clear(void)
+{
+	int i;
+	for (i = 0; i < TILE_CACHE; ++i)
+		tcache[i].state = 0;
+}
+
+static int32_t floor_div256(int32_t v)
+{
+	return v >= 0 ? v / 256 : -((255 - v) / 256);
+}
+
+/* the tile's bits, NULL for white, TILE_OUTSIDE outside the mapped area,
+ * or TILE_PENDING when it is not in memory and *budget (tiles that may
+ * still be read now) is used up */
+static const uint8_t *map_tile_bits(int lv, int32_t tx, int32_t ty, int *budget)
+{
+	int i, victim = 0, r;
+	if (tx < 0 || ty < 0)
+		return TILE_OUTSIDE;
+	for (i = 0; i < TILE_CACHE; ++i) {
+		if (tcache[i].state && tcache[i].lv == (uint32_t)lv && tcache[i].tx == (uint32_t)tx &&
+		    tcache[i].ty == (uint32_t)ty) {
+			tcache[i].use = ++tcache_clock;
+			return tcache[i].state == 2 ? tcache[i].bits : tcache[i].state == 3 ? TILE_OUTSIDE : NULL;
+		}
+		if (!tcache[i].state || tcache[i].use < tcache[victim].use)
+			victim = i;
+		if (!tcache[i].state)
+			break;
+	}
+	if (*budget <= 0)
+		return TILE_PENDING;
+	(*budget)--;
+	if (!tcache[victim].bits && !(tcache[victim].bits = zw_alloc(MAP_TILE_BYTES)))
+		return NULL;
+	tcache[victim].state = 0;
+	r = map_tile(&A.lib.map, lv, (uint32_t)tx, (uint32_t)ty, tcache[victim].bits);
+	if (r < 0)
+		return NULL;
+	tcache[victim].lv = (uint32_t)lv;
+	tcache[victim].tx = (uint32_t)tx;
+	tcache[victim].ty = (uint32_t)ty;
+	tcache[victim].state = (int8_t)(r == MAP_T_OUTSIDE ? 3 : r ? 2 : 1);
+	tcache[victim].use = ++tcache_clock;
+	return r == MAP_T_OUTSIDE ? TILE_OUTSIDE : r ? tcache[victim].bits : NULL;
+}
+
+/* outside the mapped area: light diagonal lines 16 px apart, fixed to the
+ * map (not the screen) so they move with it */
+static void hatch_tile(int32_t ox, int32_t oy, int32_t left, int32_t top)
+{
+	int32_t x0 = ox < 0 ? 0 : ox, x1 = ox + MAP_TILE > SCREEN_W ? SCREEN_W : ox + MAP_TILE;
+	int32_t y0 = oy < 0 ? 0 : oy, y1 = oy + MAP_TILE > SCREEN_H ? SCREEN_H : oy + MAP_TILE;
+	int32_t x, y;
+	for (y = y0; y < y1; ++y) {
+		uint8_t *row = A.fb + y * SCREEN_STRIDE;
+		/* first x with (world x + world y) a multiple of 16 */
+		for (x = x0 + ((-(x0 + left + y + top)) & 15); x < x1; x += 16)
+			row[x / 8] |= (uint8_t)(0x80 >> (x & 7));
+	}
+}
+
+/* a 256 x 256 tile with its top left corner at screen (ox, oy) */
+static void blit_tile(const uint8_t *bits, int32_t ox, int32_t oy)
+{
+	int r, b;
+	/* only the screen bytes the tile covers (and only rows on screen) */
+	int b0 = ox <= 0 ? 0 : (int)(ox / 8);
+	int b1 = ox + MAP_TILE - 1 >= SCREEN_W ? (SCREEN_W - 1) / 8 : (int)((ox + MAP_TILE - 1) / 8);
+	int r0 = oy < 0 ? (int)-oy : 0;
+	int r1 = oy + MAP_TILE > SCREEN_H ? (int)(SCREEN_H - oy) : MAP_TILE;
+	if (b0 > b1)
+		return;
+	for (r = r0; r < r1; ++r) {
+		const uint8_t *src = bits + r * (MAP_TILE / 8);
+		uint8_t *dst = A.fb + (oy + r) * SCREEN_STRIDE;
+		if (!(ox & 7)) {
+			/* byte aligned: a straight copy */
+			for (b = b0; b <= b1; ++b)
+				dst[b] |= src[b - ox / 8];
+			continue;
+		}
+		for (b = b0; b <= b1; ++b) {
+			int32_t px = b * 8 - ox;	/* tile pixel under this byte's first pixel */
+			int32_t sb = px >= 0 ? px / 8 : -((7 - px) / 8);
+			int sh = (int)(px - sb * 8);
+			uint8_t v = 0;
+			if (sb >= 0 && sb < MAP_TILE / 8)
+				v = (uint8_t)(src[sb] << sh);
+			if (sh && sb + 1 >= 0 && sb + 1 < MAP_TILE / 8)
+				v |= (uint8_t)(src[sb + 1] >> (8 - sh));
+			dst[b] |= v;
+		}
+	}
+}
+
+static void map_clamp(void)
+{
+	const map_level_t *l = &A.lib.map.lev[A.map_lv];
+	int32_t x0, y0, x1, y1;
+	x0 = (int32_t)l->tx0 * MAP_TILE;
+	y0 = (int32_t)l->ty0 * MAP_TILE;
+	x1 = x0 + (int32_t)l->cols * MAP_TILE;
+	y1 = y0 + (int32_t)l->rows * MAP_TILE;
+	if (A.map_x < x0)
+		A.map_x = x0, A.mvx = 0;
+	if (A.map_x > x1)
+		A.map_x = x1, A.mvx = 0;
+	if (A.map_y < y0)
+		A.map_y = y0, A.mvy = 0;
+	if (A.map_y > y1)
+		A.map_y = y1, A.mvy = 0;
+}
+
+static void draw_map(void)
+{
+	int32_t left = A.map_x - SCREEN_W / 2, top = A.map_y - SCREEN_H / 2;
+	int32_t tx, ty, tx0 = floor_div256(left), ty0 = floor_div256(top);
+	int32_t tx1 = floor_div256(left + SCREEN_W - 1), ty1 = floor_div256(top + SCREEN_H - 1);
+	/* moving: read at most one new tile a frame (the rest when it stops) */
+	int budget = A.touching || A.mvx || A.mvy ? 1 : 16;
+	char lbl[8];
+	int w;
+	memset(A.fb, 0, sizeof(A.fb));
+	A.map_pending = 0;
+	for (ty = ty0; ty <= ty1; ++ty)
+		for (tx = tx0; tx <= tx1; ++tx) {
+			const uint8_t *bits = map_tile_bits(A.map_lv, tx, ty, &budget);
+			int32_t ox = tx * MAP_TILE - left, oy = ty * MAP_TILE - top;
+			if (bits == TILE_PENDING) {
+				/* not read yet: a sparse dot grid */
+				int32_t x, y;
+				A.map_pending = 1;
+				for (y = oy + 8; y < oy + MAP_TILE; y += 16)
+					for (x = ox + 8; x < ox + MAP_TILE; x += 16)
+						if (x >= 0 && x < SCREEN_W && y >= 0 && y < SCREEN_H)
+							A.fb[y * SCREEN_STRIDE + x / 8] |= (uint8_t)(0x80 >> (x & 7));
+			} else if (bits == TILE_OUTSIDE) {
+				hatch_tile(ox, oy, left, top);
+			} else if (bits) {
+				blit_tile(bits, ox, oy);
+			}
+		}
+	if (A.map_mark) {
+		/* the place it was opened for: a cross with a white edge */
+		int closest = (int)A.lib.map.nlev - 1;
+		int32_t cx = map_convert(&A.lib.map, A.mark_x, closest, A.map_lv) - left;
+		int32_t cy = map_convert(&A.lib.map, A.mark_y, closest, A.map_lv) - top;
+		if (cx > -10 && cx < SCREEN_W + 10 && cy > -10 && cy < SCREEN_H + 10) {
+			fill((int)cx - 9, (int)cy - 2, 19, 5, WHITE);
+			fill((int)cx - 2, (int)cy - 9, 5, 19, WHITE);
+			fill((int)cx - 8, (int)cy - 1, 17, 3, BLACK);
+			fill((int)cx - 1, (int)cy - 8, 3, 17, BLACK);
+		}
+	}
+	/* the screen centre outside the mapped area: say so, bottom centre */
+	{
+		int b0 = 0;
+		if (map_tile_bits(A.map_lv, floor_div256(A.map_x), floor_div256(A.map_y), &b0) == TILE_OUTSIDE) {
+			static const char out[] = "outside map";
+			w = font_width(FONT_BOLD, out, sizeof(out) - 1);
+			fill((SCREEN_W - w) / 2 - 6, SCREEN_H - BAR_H - 1, w + 12, BAR_H + 1, WHITE);
+			fill((SCREEN_W - w) / 2 - 5, SCREEN_H - BAR_H, w + 10, BAR_H, BLACK);
+			text_at((SCREEN_W - w) / 2, SCREEN_H - 5, FONT_BOLD, out, WHITE);
+		}
+	}
+	/* zoom level, top right: "z15", or MAX at the closest */
+	if (A.map_lv >= (int)A.lib.map.nlev - 1) {
+		memcpy(lbl, "MAX", 4);
+	} else {
+		uint32_t z = A.lib.map.lev[A.map_lv].z;
+		char *q = lbl;
+		*q++ = 'z';
+		if (z >= 10)
+			*q++ = (char)('0' + z / 10);
+		*q++ = (char)('0' + z % 10);
+		*q = 0;
+	}
+	/* bold, white on black (black on white while it flashes) */
+	w = font_width(FONT_BOLD, lbl, strlen(lbl));
+	if (A.map_flash) {
+		fill(SCREEN_W - w - 11, 0, w + 11, BAR_H, BLACK);
+		fill(SCREEN_W - w - 10, 0, w + 10, BAR_H - 1, WHITE);
+		text_at(SCREEN_W - w - 5, 15, FONT_BOLD, lbl, BLACK);
+	} else {
+		fill(SCREEN_W - w - 11, 0, w + 11, BAR_H + 1, WHITE);	/* a white edge */
+		fill(SCREEN_W - w - 10, 0, w + 10, BAR_H, BLACK);
+		text_at(SCREEN_W - w - 5, 15, FONT_BOLD, lbl, WHITE);
+	}
+}
+
+/* a tile near the screen, read while nothing else is happening: 1 if read */
+static int map_prefetch(void)
+{
+	int32_t left = A.map_x - SCREEN_W / 2, top = A.map_y - SCREEN_H / 2;
+	int32_t tx, ty, tx0 = floor_div256(left) - 1, ty0 = floor_div256(top) - 1;
+	int32_t tx1 = floor_div256(left + SCREEN_W - 1) + 1, ty1 = floor_div256(top + SCREEN_H - 1) + 1;
+	for (ty = ty0; ty <= ty1; ++ty)
+		for (tx = tx0; tx <= tx1; ++tx) {
+			int budget = 0;
+			if (map_tile_bits(A.map_lv, tx, ty, &budget) == TILE_PENDING) {
+				budget = 1;
+				map_tile_bits(A.map_lv, tx, ty, &budget);
+				return 1;
+			}
+		}
+	return 0;
+}
+
+static void map_enter(uint32_t z, int32_t x, int32_t y, int mark)
+{
+	if (!A.have_lib || !A.lib.have_map) {
+		const char *lines[] = { "This wiki has no map file", "(NAME.MAP).", NULL };
+		set_message("No map", lines, A.screen);
+		return;
+	}
+	int lv = map_find_z(&A.lib.map, z);
+	if (lv < 0) {
+		/* a zoom the map does not have: its start zoom, same place */
+		uint32_t to = A.lib.map.start_z;
+		x = to >= z ? x << (to - z) : x >> (z - to);
+		y = to >= z ? y << (to - z) : y >> (z - to);
+		lv = map_find_z(&A.lib.map, to);
+		if (lv < 0)
+			lv = 0;
+	}
+	push_current();
+	A.map_lv = lv;
+	A.map_x = x;
+	A.map_y = y;
+	A.map_mark = mark;
+	A.mark_x = map_convert(&A.lib.map, x, lv, (int)A.lib.map.nlev - 1);
+	A.mark_y = map_convert(&A.lib.map, y, lv, (int)A.lib.map.nlev - 1);
+	A.mvx = A.mvy = 0;
+	A.toolbar = 0;
+	map_clamp();
+	A.screen = S_MAP;
+	A.need_draw = 1;
+}
+
+/* a tap: zoom in on that point; at the closest zoom the map stays
+ * where it is and the MAX label flashes */
+static void map_tap(int x, int y)
+{
+	int32_t wx = A.map_x + x - SCREEN_W / 2, wy = A.map_y + y - SCREEN_H / 2;
+	if (A.map_lv >= (int)A.lib.map.nlev - 1) {
+		A.map_flash = 1;
+		A.map_flash_ms = plat_ms();
+		A.need_draw = 1;
+		return;
+	}
+	wx = map_convert(&A.lib.map, wx, A.map_lv, A.map_lv + 1);
+	wy = map_convert(&A.lib.map, wy, A.map_lv, A.map_lv + 1);
+	A.map_lv++;
+	A.map_x = wx;
+	A.map_y = wy;
+	map_clamp();
+	A.need_draw = 1;
+}
+
+/* RANDOM: zoom out, keeping the centre */
+static void map_zoom_out(void)
+{
+	if (A.map_lv > 0) {
+		A.map_x = map_convert(&A.lib.map, A.map_x, A.map_lv, A.map_lv - 1);
+		A.map_y = map_convert(&A.lib.map, A.map_y, A.map_lv, A.map_lv - 1);
+		A.map_lv--;
+		map_clamp();
+	}
+	A.mvx = A.mvy = 0;
+	A.need_draw = 1;
+}
+
 static void draw(void)
 {
 	switch (A.screen) {
@@ -3189,6 +3534,7 @@ static void draw(void)
 	case S_SECTIONS: draw_sections(); break;
 	case S_LIBRARY: draw_library(); break;
 	case S_CALC: draw_calc(); break;
+	case S_MAP: draw_map(); break;
 	default: draw_message(); break;
 	}
 	present();
@@ -3231,6 +3577,7 @@ static void button(int code)
 		return;
 	A.toolbar = 0;
 	A.vel = 0;
+	A.mvx = A.mvy = 0;
 	if (A.find)
 		find_close();
 	if (A.screen == S_CALC && (code == BTN_SEARCH || code == BTN_HISTORY)) {
@@ -3276,6 +3623,10 @@ static void touch_down(int x, int y)
 	A.vel = 0;
 	A.pressed_row = -1;
 	A.pressed_key = -1;
+	A.tx_prev = x;
+	A.map_x0 = A.map_x;
+	A.map_y0 = A.map_y;
+	A.mvx = A.mvy = 0;
 	switch (A.screen) {
 	case S_CALC:
 		A.pressed_key = calc_key_at(x, y);
@@ -3368,6 +3719,7 @@ static void touch_move(int x, int y)
 	}
 	A.t_prev = A.t_last;
 	A.ty_prev = A.ty;
+	A.tx_prev = A.tx;
 	A.t_last = now;
 	A.tx = x;
 	A.ty = y;
@@ -3391,6 +3743,12 @@ static void touch_move(int x, int y)
 	if (!A.dragging)
 		return;
 	switch (A.screen) {
+	case S_MAP:
+		A.map_x = A.map_x0 - (x - A.tx0);
+		A.map_y = A.map_y0 - (y - A.ty0);
+		map_clamp();
+		A.need_draw = 1;
+		break;
 	case S_ARTICLE: {
 		int32_t s = A.scroll0 - (y - A.ty0);
 		if (s < 0)
@@ -3454,6 +3812,24 @@ static void touch_up(int x, int y)
 	A.need_draw = 1;
 
 	switch (A.screen) {
+	case S_MAP:
+		if (was_drag) {
+			/* fling, as for an article, in both directions */
+			int32_t dt = (int32_t)(A.t_last - A.t_prev);
+			if (dt > 0 && dt < 120 && plat_ms() - A.t_last < 80 &&
+			    (int32_t)(A.t_prev - A.stall_ms) > 0) {
+				A.mvx = (int32_t)(A.tx_prev - A.tx) * 16 * 20 / dt;
+				A.mvy = (int32_t)(A.ty_prev - A.ty) * 16 * 20 / dt;
+				if (A.mvx > 16 * 60) A.mvx = 16 * 60;
+				if (A.mvx < -16 * 60) A.mvx = -16 * 60;
+				if (A.mvy > 16 * 60) A.mvy = 16 * 60;
+				if (A.mvy < -16 * 60) A.mvy = -16 * 60;
+				A.anim_ms = plat_ms();
+			}
+		} else {
+			map_tap(x, y);
+		}
+		return;
 	case S_CALC:
 		if (key >= 0) {
 			const calc_key_t *k = &calc_lay()->keys[key];
@@ -3733,7 +4109,7 @@ void app_event(const void *ev)
 			else if (e->code >= 32 && e->code < 127)
 				query_add(e->code >= 'A' && e->code <= 'Z' ? e->code + 32 : e->code);
 			A.need_draw = 1;
-		} else if (A.screen == S_ARTICLE && e->code == 8) {
+		} else if ((A.screen == S_ARTICLE || A.screen == S_MAP) && e->code == 8) {
 			go_back();
 		}
 		break;
@@ -3766,7 +4142,7 @@ static int button_settling(void)
 
 static int animating(void)
 {
-	return A.vel != 0 || A.hist_down || A.rnd_down || button_settling() || (A.touching && A.pressed_key >= 0 &&
+	return A.vel != 0 || A.mvx != 0 || A.mvy != 0 || A.map_flash || A.hist_down || A.rnd_down || button_settling() || (A.touching && A.pressed_key >= 0 &&
 			      keys[A.pressed_key].code == K_BS && (A.screen == S_SEARCH || A.screen == S_ARTICLE)) ||
 	       (A.find && A.find_dirty);
 }
@@ -3774,6 +4150,10 @@ static int animating(void)
 static void tick(void)
 {
 	uint32_t now = plat_ms();
+	if (A.map_flash && (A.screen != S_MAP || now - A.map_flash_ms >= 250)) {
+		A.map_flash = 0;
+		A.need_draw = 1;
+	}
 	if (A.hist_up_pending && now - A.hist_up_ms >= BOUNCE_MS) {
 		A.hist_up_pending = 0;
 		A.hist_down = 0;
@@ -3787,6 +4167,8 @@ static void tick(void)
 		A.rnd_down = 0;
 		if (A.screen == S_CALC)
 			calc_leave();
+		else if (A.screen == S_MAP)
+			map_zoom_out();
 		else
 			random_article();
 	} else if (A.rnd_down && !A.rnd_up_pending && now - A.rnd_down_ms >= HOLD_MS) {
@@ -3795,6 +4177,23 @@ static void tick(void)
 			calc_leave();
 		else
 			calc_enter();
+	}
+	if ((A.mvx || A.mvy) && A.screen == S_MAP) {
+		while ((int32_t)(now - A.anim_ms) >= 20 && (A.mvx || A.mvy)) {
+			A.anim_ms += 20;
+			A.map_x += A.mvx / 16;
+			A.map_y += A.mvy / 16;
+			map_clamp();
+			A.mvx = A.mvx * 15 / 16;
+			A.mvy = A.mvy * 15 / 16;
+			if (A.mvx > -12 && A.mvx < 12)
+				A.mvx = 0;
+			if (A.mvy > -12 && A.mvy < 12)
+				A.mvy = 0;
+			A.need_draw = 1;
+		}
+	} else if (A.screen != S_MAP) {
+		A.mvx = A.mvy = 0;
 	}
 	if (A.vel && A.screen == S_ARTICLE) {
 		while ((int32_t)(now - A.anim_ms) >= 20 && A.vel) {
@@ -3843,6 +4242,14 @@ static int idle_work(void)
 	if (A.need_draw) {
 		draw();
 		return 1;
+	}
+	if (A.screen == S_MAP && !A.touching && !A.mvx && !A.mvy) {
+		if (A.map_pending) {
+			draw();		/* reads what moving left out */
+			return 1;
+		}
+		if (map_prefetch())
+			return 1;
 	}
 	if (A.screen == S_ARTICLE && A.have_article && !A.touching && !A.vel) {
 		int f = lay_fill_pending(&A.lay, A.scroll, SCREEN_H);
@@ -4195,6 +4602,13 @@ void app_describe(char *out, int cap)
 	}
 	case S_MESSAGE:
 		n = snprintf(tmp, sizeof(tmp), "message \"%s\" \"%s\"", A.msg_title, A.nmsg ? A.msg[0] : "");
+		break;
+	case S_MAP:
+		n = snprintf(tmp, sizeof(tmp), "map z=%u%s x=%d y=%d back=%d%s%s",
+			     (unsigned)A.lib.map.lev[A.map_lv].z,
+			     A.lib.map.lev[A.map_lv].scale != 65536 ? "+" : "",
+			     (int)A.map_x, (int)A.map_y, A.nback, A.map_mark ? " mark" : "",
+			     A.map_pending ? " tilewait" : "");
 		break;
 	default:
 		n = snprintf(tmp, sizeof(tmp), "%s", s);

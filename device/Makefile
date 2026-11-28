@@ -30,7 +30,7 @@ ZSTD    := -DMEM_FORCE_MEMORY_ACCESS=3 -DZSTD_LEGACY_SUPPORT=0 -DZSTD_DISABLE_AS
 
 SLOW_SRC := src/app.c src/library.c src/fat.c src/index.c src/fold.c src/calc.c src/pic.c \
             src/tex.c fonts/fonts.c device/plat_grifo.c
-FAST_SRC := src/zim.c src/blockdev.c src/font.c src/gfx.c src/html.c src/layout.c \
+FAST_SRC := src/zim.c src/blockdev.c src/font.c src/gfx.c src/html.c src/layout.c src/map.c \
             third_party/xz/xz_crc32.c third_party/xz/xz_dec_stream.c third_party/xz/xz_dec_lzma2.c
 ZSTD_SRC := third_party/zstd/zstddeclib.c
 

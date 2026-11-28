@@ -192,6 +192,39 @@ static int zim_read_cb(void *ctx, uint64_t off, void *buf, uint32_t len)
 	return ZW_OK;
 }
 
+/* NAME.MAP and its pieces NAME.M01 ... (each but the last 2^mshift bytes),
+ * mapped onto the card the first time each is read */
+static int map_read_cb(void *ctx, uint64_t off, void *buf, uint32_t len)
+{
+	library_t *L = ctx;
+	uint8_t *p = buf;
+	while (len) {
+		uint32_t c = (uint32_t)(off >> L->mshift);
+		uint64_t base = (uint64_t)c << L->mshift;
+		uint32_t in = (uint32_t)(off - base), n, k = L->nchunks + L->npchunks + c;
+		int r;
+		if (c >= L->nmchunks)
+			return ZW_ERANGE;
+		if (!L->chunk_ready[k]) {
+			if ((r = fat_build_extents(L->vol, &L->chunk[k], NULL, NULL)) < 0)
+				return r;
+			L->chunk_ready[k] = 1;
+			L->ext_dirty = 1;
+		}
+		n = L->chunk[k].size - in;
+		if (n > len)
+			n = len;
+		if (!n || in > L->chunk[k].size)
+			return ZW_EIO;
+		if ((r = fat_read(L->vol, &L->chunk[k], in, p, n)) < 0)
+			return r;
+		p += n;
+		off += n;
+		len -= n;
+	}
+	return ZW_OK;
+}
+
 /* the same for the picture file's pieces */
 static int pic_read_cb(void *ctx, uint64_t off, void *buf, uint32_t len)
 {
@@ -267,7 +300,7 @@ static void load_extents(library_t *L)
 		}
 	}
 	if (len < 8 || zw_rd32(data) != EXT_MAGIC ||
-	    (n = zw_rd32(data + 4)) != L->nchunks + L->npchunks)
+	    (n = zw_rd32(data + 4)) != L->nchunks + L->npchunks + L->nmchunks)
 		goto done;
 	for (i = 0; i < n; ++i) {
 		uint32_t size, first, stamp, bytes;
@@ -295,7 +328,7 @@ void lib_save_extents(library_t *L)
 	uint32_t i, len = 8, off = 8;
 	uint8_t *data;
 	char name[32];
-	uint32_t all = L->nchunks + L->npchunks;
+	uint32_t all = L->nchunks + L->npchunks + L->nmchunks;
 	if (!L->ext_dirty)
 		return;
 	for (i = 0; i < all; ++i)
@@ -392,6 +425,36 @@ int lib_open(library_t *L, fat_vol_t *v, const lib_info_t *info)
 			if (sz != (1u << L->pshift))
 				L->npchunks = 0;	/* not pieces of one file */
 		}
+		/* map tiles: NAME.MAP */
+		lib_path(info, ".MAP", name);
+		if (L->nchunks + L->npchunks < LIB_MAX_CHUNK &&
+		    fat_lookup(v, name, &L->chunk[L->nchunks + L->npchunks]) == 0) {
+			uint32_t m0 = L->nchunks + L->npchunks, sz = L->chunk[m0].size;
+			L->nmchunks = 1;
+			L->mshift = 32;
+			/* a map over 4 GB goes on in NAME.M01, M02 ... */
+			for (i = 1; i < 100 && m0 + i < LIB_MAX_CHUNK; ++i) {
+				char ext[5] = ".M00";
+				ext[2] = (char)('0' + i / 10);
+				ext[3] = (char)('0' + i % 10);
+				lib_path(info, ext, name);
+				if (fat_lookup(v, name, &L->chunk[m0 + i]) < 0)
+					break;
+				L->nmchunks++;
+			}
+			if (L->nmchunks > 1) {
+				L->mshift = 0;
+				while (L->mshift < 31 && (1u << L->mshift) < sz)
+					L->mshift++;
+				for (i = 1; i + 1 < L->nmchunks; ++i)
+					if (L->chunk[m0 + i].size != sz)
+						break;
+				if (sz != (1u << L->mshift) || i + 1 < L->nmchunks) {
+					zw_log("map pieces are not all the same size: map not used");
+					L->nmchunks = 0;
+				}
+			}
+		}
 	}
 	load_extents(L);
 	L->zim_io.read = zim_read_cb;
@@ -413,6 +476,16 @@ int lib_open(library_t *L, fat_vol_t *v, const lib_info_t *info)
 		if (!L->have_pics)
 			zw_log("pictures not used (made from another ZIM?)");
 	}
+	if (L->nmchunks) {
+		L->map_io.read = map_read_cb;
+		L->map_io.ctx = L;
+		L->map_io.size = 0;
+		for (i = 0; i < L->nmchunks; ++i)
+			L->map_io.size += L->chunk[L->nchunks + L->npchunks + i].size;
+		L->have_map = map_open(&L->map, &L->map_io) == ZW_OK;
+		if (!L->have_map)
+			zw_log("map not used (not a map file?)");
+	}
 	if (!info->prepared) {
 		char t[128];
 		if (zim_metadata(&L->zim, "Title", t, sizeof(t)) == 0 && t[0])
@@ -431,7 +504,7 @@ void lib_close(library_t *L)
 	if (L->info.prepared)
 		idx_close(&L->idx);
 	fat_close(&L->idx_file);
-	for (i = 0; i < L->nchunks + L->npchunks; ++i)
+	for (i = 0; i < L->nchunks + L->npchunks + L->nmchunks; ++i)
 		fat_close(&L->chunk[i]);
 	memset(L, 0, sizeof(*L));
 }

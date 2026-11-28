@@ -10,7 +10,7 @@
 #define ZW_H
 
 /* release number: shown on the search screen and by zimprep --version */
-#define ZW_VERSION "1.0.59"
+#define ZW_VERSION "1.0.60"
 
 #include <stdint.h>
 #include <stddef.h>

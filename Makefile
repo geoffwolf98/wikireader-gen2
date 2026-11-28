@@ -18,7 +18,7 @@ WEBP_LIBS := $(shell pkg-config --libs libwebp 2>/dev/null)
 ifneq ($(WEBP_LIBS),)
 $(BUILD)/tools/pictures.o: CFLAGS += -DZW_HAVE_WEBP $(shell pkg-config --cflags libwebp)
 endif
-APP   := src/app.c src/library.c src/blockdev.c src/fat.c src/html.c \
+APP   := src/app.c src/library.c src/map.c src/blockdev.c src/fat.c src/html.c \
          src/layout.c src/font.c src/gfx.c src/tex.c src/calc.c fonts/fonts.c
 
 obj = $(patsubst %.c,$(BUILD)/%.o,$(1))

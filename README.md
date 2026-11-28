@@ -1,6 +1,6 @@
 # zimwiki: ZIM reader firmware for the Openmoko WikiReader
 
-Version 1.0.59 (released as *WikiReader Gen2*). The version and build date
+Version 1.0.60 (released as *WikiReader Gen2*). The version and build date
 are shown at the bottom of the search screen; `zimprep --version` prints
 it for the PC tool.
 
@@ -239,6 +239,17 @@ search and slow pages), but the device then has to create those files
 itself, which on a nearly full card can freeze or reset it. It is not
 supported.
 
+### Map files
+
+A wiki can come with a tiled map, `NAME.MAP`, next to its other files
+(made by ZIMAPS, not by zimprep). Links of the form `zwmap:Z/X/Y` (zoom,
+then world pixel x and y at that zoom) open the map view there. The
+format is described in `src/map.h`: one seamless 1-bit map per zoom in
+256 x 256 tiles, each a zstd frame, white tiles not stored. Tiles can be
+marked as outside the mapped area (drawn hatched), and a level can be a
+zoom drawn larger (MAX). The file is
+mapped onto the card like the picture files, the first time it is read.
+
 ### What is in a ZIM
 
 `zimprep --types INPUT.zim` prints one line per MIME type, biggest first:
@@ -339,6 +350,7 @@ Notes:
 | Type | results update as you type; tap one to open it. Drag the results to put the keyboard away, tap the search bar to bring it back; 123 for digits and punctuation |
 | Drag | scroll an article or a list (flick for momentum) |
 | Tap a link | open it (dotted underline) |
+| Map view (a "Show on map" link, wikis with `NAME.MAP`) | drag to move the map (flick for momentum); tap to zoom in on that point (at the closest zoom, MAX, a tap centres it); RANDOM zooms out (held: calculator as usual); HISTORY goes back. The zoom is shown top right; a cross marks the place the map was opened for |
 | Tap elsewhere in an article | toolbar: Back, List (sections: tap one to jump, Back returns), Top, Prev/Next section, Find |
 | Find (toolbar) | find in the page: type and it searches as you go (case, accents and punctuation ignored, parts of words too); the match's first letter is shown inverted with a mark in the margin. Drag or tap the page to put the keyboard away; the bar shows ◀ 3/17 ▶ ✕; tap the word on the bar to type again. Tap the page again, ✕ or any button to stop. Find again in the same page offers the last word. Captions hidden with Pictures off are not searched |
 | Power | saves your place and switches off (also after 2 minutes idle) |
@@ -526,6 +538,7 @@ now and then, or grifo's watchdog resets the unit after 20 s.
 * 1.0.49: `--add-pictures` ran on one thread unless given `--threads` (the default, all CPUs, was worked out after it branched off); it now uses all CPUs and says how many. The slimming line prints GB for big wikis. Figures from the full English Wikipedia (2026-08 maxi, 32 threads, 1.0.47): reclustering 37 min (was 107), the whole text step 39 min (was 1 h 50), HTML 531.6 GB slimmed to 145.6 GB, ZIM pieces 29.6 GB (were 74.0).
 * 1.0.50: Safe mode: hold SEARCH while switching on (until the message) when it crashes or freezes at every start. It clears ZWSTATE.DAT (the page it reopens, the settings, the calculator's Ans), makes the wiki's file map again for that start, and keeps the history; the SEARCH press itself is ignored. The app reads the buttons straight from port P6 at start (one button held is fine with the boot loader; several open its menu). c33emu and zimwiki-headless take ZW_HELD=search to test it; tested on both. zimprep no longer prints "finding pictures 100%" twice.
 * 1.0.59: `zimprep --types`: the last cluster's size no longer includes the directory entries and pointer lists that libzim writes after the clusters, which made whatever sat in the last cluster (the title listing in English Wikipedia: "2.51 GB") look several GB too big. The total is now the clusters only. Only zimprep changed.
+* 1.0.60: map view, for street atlases made by ZIMAPS. A wiki can have a tiled map (`NAME.MAP`, see [Map files](#map-files)); `zwmap:Z/X/Y` links open it full screen: drag to move with momentum, tap to zoom in on the point, RANDOM to zoom out, HISTORY back (the map position is kept on the Back list). Tiles are read as they come into view (at most one per frame while moving, the rest when it stops, then the ring around the screen in idle time) and 24 are kept in memory. Emulated: a frame from cached tiles is about 0.37 M instructions; opening the map (4 tiles) about 0.27 s. Levels can be a zoom drawn larger (a 16.16 scale field; ZIMAPS adds z17 × 1.5, shown as MAX). A tap at MAX does not move the map; the zoom label (bold, white on black, top right) flashes instead. Tiles can be marked as outside the mapped area: they are drawn with a light diagonal hatch, and "outside map" shows when the screen centre is in one. Maps over 4 GB (a whole-UK atlas is about 20 GB): map format 2 has 64-bit index entries (48-bit offset, 16-bit length; format 1 is still read), and the file can be split into pieces for FAT32, NAME.MAP then NAME.M01, M02 ..., read as one. New: src/map.c, map.h; library finds NAME.MAP and its pieces; html.c keeps zwmap: links. Pages without such links are unchanged (test suite: 40 passed).
 * 1.0.58: tools/sim.sh: the Favourites tab and star now show in the simulator. It reads small files from its own state folder (build/sim-state), and only WIKIFONT.BIN was copied there; each wiki's NAME.FAV is now copied in once (never over the simulator's own saved favourites), and removed if the wiki has none, as on the device. Only sim.sh changed.
 * 1.0.57: `zimprep --types INPUT.zim` lists what a ZIM holds by MIME type (entries and estimated size, biggest first) and what --recluster does with each: kept as articles or title lists, left out (pictures, video, audio, subtitles, the full text index), or kept but not used by the WikiReader, which is where any other dead weight shows up (map tiles, PDFs, scripts). It reads only the directory and the cluster list, so it takes seconds even for a 100 GB ZIM. Only zimprep changed.
 * 1.0.56: zimprep --recluster also leaves out video, audio and subtitle files (video/*, audio/*, application/ogg, text/vtt) and redirects to them, as it already did pictures. The WikiReader never showed them (the HTML converter skips video, audio, source and track), but they stayed in the .Z files: a "top 100" Wikipedia ZIM gave 282 MB of which 269 MB was WebM video and 10 MB Ogg audio, for about 5 MB of text. zimprep reports how many it left out. `--add-pictures` still accepts a wiki made by zimprep 1.0.55 or older (media kept) by trying the old numbering too. Only zimprep changed (init.app only by its version number). The test ZIM gains a video, an audio file and subtitles on the Cattle page.

@@ -811,6 +811,20 @@ static uint16_t add_link(parser_t *p, const char *href, uint32_t n)
 		d->links_len += flen + 1;
 		return (uint16_t)d->nlinks++;
 	}
+	if (n > 6 && n < 48 && !memcmp(href, "zwmap:", 6)) {
+		/* the map view (NAME.MAP): "zwmap:Z/X/Y", kept with ns '@' */
+		uint32_t m = n - 6;
+		if (grow((void **)&d->links, &d->links_cap, d->links_len + m + 4, 1) ||
+		    grow((void **)&d->link_off, &d->link_off_cap, d->nlinks + 1, sizeof(uint32_t)))
+			return 0xffff;
+		d->link_off[d->nlinks] = d->links_len;
+		d->links[d->links_len++] = '@';
+		memcpy(d->links + d->links_len, href + 6, m);
+		d->links_len += m;
+		d->links[d->links_len++] = 0;
+		d->links[d->links_len++] = 0;	/* no section */
+		return (uint16_t)d->nlinks++;
+	}
 	if (contains(href, n > 8 ? 8 : n, ":") ||
 	    (n > 1 && href[0] == '/' && href[1] == '/'))
 		return 0xffff;	/* anchors, http:, mailto:, protocol relative */

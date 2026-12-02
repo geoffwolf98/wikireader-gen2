@@ -1,7 +1,18 @@
 /* gamestest: every Untangle and Net puzzle made can be solved, and starts
  * unsolved.  Includes games.c to reach its state. */
 #include <stdio.h>
+#include <stdlib.h>
 #include "../src/games.c"
+
+/* the platform, as far as games.c needs it */
+static uint32_t fake_ms;
+uint32_t plat_ms(void) { return fake_ms += 7; }
+void plat_keepalive(void) {}
+int plat_save(const char *name, const void *data, uint32_t len) { return 0; }
+int plat_load_max(const char *name, uint32_t max, uint8_t **data, uint32_t *len) { return -1; }
+void bd_invalidate(void) {}
+void *zw_calloc(size_t n) { return calloc(1, n); }
+void zw_free(void *p) { free(p); }
 
 int main(void)
 {
@@ -66,6 +77,62 @@ int main(void)
 				if (!G.lock[0] || G.tile[0] != t) { printf("lock failed\n"); bad++; }
 			}
 		}
+	/* chess through the touch interface */
+	{
+		static uint8_t fb[SCREEN_H * SCREEN_STRIDE];
+		int k;
+		games_open(12345);
+		start(GM_CHESS, 0);
+		games_draw(fb);
+		/* e2-e4 by two taps, then the reply */
+		games_touch(GT_DOWN, 4 * SQ + 13, 6 * SQ + 13, 0);
+		games_touch(GT_UP, 4 * SQ + 13, 6 * SQ + 13, 10);
+		games_touch(GT_DOWN, 4 * SQ + 13, 4 * SQ + 13, 20);
+		games_touch(GT_UP, 4 * SQ + 13, 4 * SQ + 13, 30);
+		if (G.ch_think != 1 || ch_plies() != 1) { printf("chess: move not made\n"); bad++; }
+		games_draw(fb);
+		games_tick(100);
+		if (G.ch_think || ch_plies() != 2) { printf("chess: no reply\n"); bad++; }
+		/* a drag: g1 to f3 */
+		games_touch(GT_DOWN, 6 * SQ + 13, 7 * SQ + 13, 0);
+		games_touch(GT_MOVE, 5 * SQ + 13, 6 * SQ + 13, 10);
+		games_touch(GT_UP, 5 * SQ + 13, 5 * SQ + 13, 20);
+		if (ch_plies() != 3) { printf("chess: drag move not made\n"); bad++; }
+		games_draw(fb);
+		games_tick(200);
+		/* mate in one by tapping: Qh5xf7 */
+		ch_set_fen("r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 0 1");
+		ch_refresh();
+		G.ch_think = 0;
+		games_touch(GT_DOWN, 7 * SQ + 13, 3 * SQ + 13, 0);
+		games_touch(GT_UP, 7 * SQ + 13, 3 * SQ + 13, 10);
+		games_touch(GT_DOWN, 5 * SQ + 13, 1 * SQ + 13, 20);
+		games_touch(GT_UP, 5 * SQ + 13, 1 * SQ + 13, 30);
+		games_draw(fb);
+		if (G.ch_status != CH_MATE || G.ch_think) { printf("chess: mate not seen\n"); bad++; }
+		if (getenv("SHOT")) { FILE *f = fopen(getenv("SHOT"), "wb"); fprintf(f, "P4\n256 208\n"); fwrite(fb, 1, sizeof(fb), f); fclose(f); }
+		/* a move after mate does nothing; Undo takes the mate back */
+		games_touch(GT_DOWN, 0 * SQ + 13, 6 * SQ + 13, 0);
+		games_touch(GT_UP, 0 * SQ + 13, 6 * SQ + 13, 10);
+		if (G.ch_sel != -1) { printf("chess: played on after mate\n"); bad++; }
+		games_touch(GT_DOWN, PANEL_X + 10, PB_H + 10, 0);
+		games_touch(GT_UP, PANEL_X + 10, PB_H + 10, 10);
+		if (G.ch_status != CH_PLAYING || ch_side() != CH_WHITE) { printf("chess: undo after mate\n"); bad++; }
+		/* engine against engine through ch_tick until the game ends */
+		start(GM_CHESS, 0);
+		ch_start();
+		for (k = 0; k < 400 && G.ch_status == CH_PLAYING; ++k) {
+			int lv = G.level[GM_CHESS];
+			ch_move_t m = ch_think(2, 3000, 100000, NULL, NULL, NULL, NULL, NULL);
+			(void)lv;
+			ch_play(m);
+			ch_refresh();
+			G.ch_think = G.ch_status == CH_PLAYING;
+			games_draw(fb);
+			games_tick(0);
+		}
+		if (G.ch_status == CH_PLAYING) { printf("chess: game did not end\n"); bad++; }
+	}
 	printf("%s (mean crossings %d, untangle solved by touch %d/600)\n", bad ? "FAIL" : "ok", crosses / 3000, uwon);
 	return bad != 0;
 }

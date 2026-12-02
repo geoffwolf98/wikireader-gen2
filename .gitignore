@@ -2,3 +2,4 @@ build/
 device/build/
 *.o
 *.d
+/WikireaderGen2*.zip

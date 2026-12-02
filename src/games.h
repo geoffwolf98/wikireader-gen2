@@ -1,7 +1,7 @@
 /*
  * zimwiki - games: Untangle and Net, after Simon Tatham's Portable
  * Puzzle Collection (written afresh for the 240 x 208 1-bit touch
- * screen; no code from the collection).
+ * screen; no code from the collection), and Chess (engine in chess.c).
  *
  * Opened from the Games button on the search screen.  The app passes
  * touches, buttons and time in, and draws through games_draw.

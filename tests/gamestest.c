@@ -11,6 +11,8 @@ void plat_keepalive(void) {}
 int plat_save(const char *name, const void *data, uint32_t len) { return 0; }
 int plat_load_max(const char *name, uint32_t max, uint8_t **data, uint32_t *len) { return -1; }
 void bd_invalidate(void) {}
+static int presents;
+void plat_present(const uint8_t *fb) { presents++; }
 void *zw_calloc(size_t n) { return calloc(1, n); }
 void zw_free(void *p) { free(p); }
 
@@ -118,6 +120,47 @@ int main(void)
 		games_touch(GT_DOWN, PANEL_X + 10, PB_H + 10, 0);
 		games_touch(GT_UP, PANEL_X + 10, PB_H + 10, 10);
 		if (G.ch_status != CH_PLAYING || ch_side() != CH_WHITE) { printf("chess: undo after mate\n"); bad++; }
+		/* Swap: you play Black, the WikiReader opens; once only */
+		start(GM_CHESS, 1);
+		ch_start();
+		games_draw(fb);
+		games_touch(GT_DOWN, PANEL_X + 10, 3 * PB_H + 10, 0);
+		games_touch(GT_UP, PANEL_X + 10, 3 * PB_H + 10, 10);
+		if (G.ch_human != CH_BLACK || G.ch_think != 1) { printf("chess: swap\n"); bad++; }
+		games_draw(fb);
+		games_tick(0);
+		if (ch_plies() != 1 || ch_side() != CH_BLACK || ch_can_swap()) { printf("chess: swap opening\n"); bad++; }
+		/* the board is turned: e7 (Black's pawn) is near the bottom */
+		if (sq_at(3 * SQ + 13, 6 * SQ + 13) != 52) { printf("chess: flip %d\n", sq_at(3 * SQ + 13, 6 * SQ + 13)); bad++; }
+		/* a hint: thinks, then selects a black piece and marks its square */
+		games_touch(GT_DOWN, PANEL_X + 10, 3 * PB_H + 10, 0);
+		games_touch(GT_UP, PANEL_X + 10, 3 * PB_H + 10, 10);
+		if (G.ch_think != 1 || !G.ch_hinting) { printf("chess: hint not asked\n"); bad++; }
+		presents = 0;
+		games_draw(fb);
+		games_tick(0);
+		if (!G.ch_hint || G.ch_sel != CH_FROM(G.ch_hint) || ch_plies() != 1 || G.ch_hints != 1)
+			{ printf("chess: hint not shown\n"); bad++; }
+		if (CH_COLOUR(ch_piece(G.ch_sel)) != CH_BLACK) { printf("chess: hint for the wrong side\n"); bad++; }
+		/* play the hint by tapping its square */
+		{
+			int to = CH_TO(G.ch_hint);
+			games_draw(fb);
+			games_touch(GT_DOWN, sq_x(to) + 13, sq_y(to) + 13, 0);
+			games_touch(GT_UP, sq_x(to) + 13, sq_y(to) + 13, 10);
+			if (ch_plies() != 2 || G.ch_hint) { printf("chess: hint move not played\n"); bad++; }
+			games_draw(fb);
+			games_tick(0);
+		}
+		/* the move list opens from "Mv", closes with a tap */
+		games_touch(GT_DOWN, PANEL_X + 10, SCREEN_H - 6, 0);
+		games_touch(GT_UP, PANEL_X + 10, SCREEN_H - 6, 10);
+		if (!G.ch_list || ch_nsan != 3 || ch_plies() != 3) { printf("chess: move list %d\n", ch_nsan); bad++; }
+		games_draw(fb);
+		if (getenv("SHOT2")) { FILE *f = fopen(getenv("SHOT2"), "wb"); fprintf(f, "P4\n256 208\n"); fwrite(fb, 1, sizeof(fb), f); fclose(f); }
+		games_touch(GT_DOWN, 60, 100, 0);
+		games_touch(GT_UP, 60, 100, 10);
+		if (G.ch_list) { printf("chess: move list did not close\n"); bad++; }
 		/* engine against engine through ch_tick until the game ends */
 		start(GM_CHESS, 0);
 		ch_start();

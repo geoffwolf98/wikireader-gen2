@@ -30,7 +30,9 @@ typedef uint32_t ch_move_t;
 #define CH_MAX_MOVES 256
 
 /* game state */
-enum { CH_PLAYING, CH_MATE, CH_STALEMATE, CH_DRAW50, CH_DRAWREP, CH_DRAWMAT };
+enum { CH_PLAYING, CH_MATE, CH_STALEMATE, CH_DRAW50, CH_DRAWREP, CH_DRAWMAT,
+       CH_DRAWLONG };		/* the game reached CH_MAX_PLIES */
+#define CH_MAX_PLIES 950	/* half moves in a game (the history's room) */
 
 void ch_init(void);			/* once: hash keys */
 void ch_new(void);			/* the starting position */
@@ -46,6 +48,10 @@ ch_move_t ch_last(void);		/* the last move made, or 0 */
 ch_move_t ch_history(int i);		/* move i of the game (0 = first) */
 int ch_status(void);			/* CH_PLAYING or why the game is over */
 uint32_t ch_perft(int depth);
+
+/* the game so far in standard notation (SAN: e4, Nbd7, exd6, O-O-O,
+ * e8=Q+, Rd8#), one move per entry; returns the count (at most max) */
+int ch_san_list(char (*out)[8], int max);
 
 /* search for the side to move.  Stops at max_depth, after max_nodes, or
  * after max_ms by now(); poll() is called every 1024 nodes (the device's

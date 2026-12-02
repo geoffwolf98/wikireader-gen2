@@ -98,6 +98,47 @@ int main(int argc, char **argv)
 	best("r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 0 1", 3, "h5f7");	/* mate */
 	best("4k3/8/8/3q4/8/8/3R4/3RK3 w - - 0 1", 3, "d2d5");			/* win the queen */
 	best("kbK5/pp6/1P6/8/8/8/8/R7 w - - 0 1", 4, "a1a6");			/* Morphy: mate in 2 */
+	/* notation: Morphy's Opera game (castling long, Nbd7, checks, mate) */
+	{
+		static const char *uci[] = { "e2e4", "e7e5", "g1f3", "d7d6", "d2d4", "c8g4", "d4e5", "g4f3",
+			"d1f3", "d6e5", "f1c4", "g8f6", "f3b3", "d8e7", "b1c3", "c7c6", "c1g5", "b7b5",
+			"c3b5", "c6b5", "c4b5", "b8d7", "e1c1", "a8d8", "d1d7", "d8d7", "h1d1", "e7e6",
+			"b5d7", "f6d7", "b3b8", "d7b8", "d1d8" };
+		static const char *want = "e4 e5 Nf3 d6 d4 Bg4 dxe5 Bxf3 Qxf3 dxe5 Bc4 Nf6 Qb3 Qe7 "
+			"Nc3 c6 Bg5 b5 Nxb5 cxb5 Bxb5+ Nbd7 O-O-O Rd8 Rxd7 Rxd7 Rd1 Qe6 Bxd7+ Nxd7 Qb8+ Nxb8 Rd8#";
+		static char sl[64][8];
+		char got[512] = "";
+		int i, n;
+		ch_new();
+		for (i = 0; i < 33; ++i)
+			if (ch_play(mv(uci[i]))) { printf("FAIL opera move %d %s\n", i, uci[i]); bad++; break; }
+		n = ch_san_list(sl, 64);
+		for (i = 0; i < n; ++i) { if (i) strcat(got, " "); strcat(got, sl[i]); }
+		if (strcmp(got, want)) { printf("FAIL san:\n got  %s\n want %s\n", got, want); bad++; }
+		if (ch_status() != CH_MATE || ch_plies() != 33) { printf("FAIL san list changed the game\n"); bad++; }
+		/* en passant, promotion with check, rank disambiguation, short castling */
+		ch_set_fen("1k6/4P3/8/3pP3/R7/8/8/R3K2R w K d6 0 1");
+		ch_play(mv("e5d6")); ch_play(mv("b8b7")); ch_play(mv("e7e8q")); ch_play(mv("b7b6"));
+		ch_play(mv("a4a2")); ch_play(mv("b6c5")); ch_play(mv("e1g1"));
+		n = ch_san_list(sl, 64);
+		got[0] = 0;
+		for (i = 0; i < n; ++i) { if (i) strcat(got, " "); strcat(got, sl[i]); }
+		if (strcmp(got, "exd6 Kb7 e8=Q Kb6 R4a2 Kc5 O-O")) { printf("FAIL san 2: %s\n", got); bad++; }
+	}
+	/* the length cap ends the game as a draw: knights wander (the
+	 * repetition and 50 move rules are not checked by ch_play) */
+	{
+		int i, ok = 1;
+		ch_new();
+		for (i = 0; i < CH_MAX_PLIES && ok; ++i) {
+			static const char *seq[] = { "g1f3", "g8f6", "f3g1", "f6g8" };
+			ok = ch_play(mv(seq[i & 3])) == 0;
+		}
+		if (!ok || ch_status() != CH_DRAWLONG || ch_play(mv("g1f3")) == 0) {
+			printf("FAIL length cap (%d plies, status %d)\n", ch_plies(), ch_status());
+			bad++;
+		}
+	}
 	/* speed: the starting position */
 	{
 		int sc, d;

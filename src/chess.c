@@ -591,7 +591,7 @@ int ch_play(ch_move_t m)
 {
 	uint32_t ml[CH_MAX_MOVES];
 	int n = legal88(ml), i;
-	if (nhist >= MAX_HIST - MAX_PLY - 8)
+	if (nhist >= CH_MAX_PLIES)
 		return -1;
 	for (i = 0; i < n; ++i)
 		if (to_pub(ml[i]) == m) {
@@ -639,6 +639,78 @@ uint32_t ch_perft(int depth)
 	return c;
 }
 
+/* m (a legal internal move) in SAN, for the position now */
+static void san(uint32_t m, char *o)
+{
+	static const char pc[] = " PNBRQK";
+	uint32_t ml[CH_MAX_MOVES];
+	int f = M_FROM(m), t = M_TO(m), fl = M_FLAGS(m), p = CH_TYPE(bd[f]), n, i;
+	char *q = o;
+	if (fl & F_CASTLE) {
+		q += t > f ? (memcpy(q, "O-O", 3), 3) : (memcpy(q, "O-O-O", 5), 5);
+	} else {
+		if (p == CH_P) {
+			if (fl & F_CAP)
+				*q++ = (char)('a' + (f & 7));
+		} else {
+			/* another piece of the kind that can go there: say
+			 * which by file, else rank, else both */
+			int same = 0, file = 0, rank = 0;
+			*q++ = pc[p];
+			n = legal88(ml);
+			for (i = 0; i < n; ++i) {
+				int g = M_FROM(ml[i]);
+				if (g == f || M_TO(ml[i]) != t || CH_TYPE(bd[g]) != p)
+					continue;
+				same = 1;
+				if ((g & 7) == (f & 7)) file = 1;
+				if ((g >> 4) == (f >> 4)) rank = 1;
+			}
+			if (same) {
+				if (!file)
+					*q++ = (char)('a' + (f & 7));
+				else if (!rank)
+					*q++ = (char)('1' + (f >> 4));
+				else {
+					*q++ = (char)('a' + (f & 7));
+					*q++ = (char)('1' + (f >> 4));
+				}
+			}
+		}
+		if (fl & F_CAP)
+			*q++ = 'x';
+		*q++ = (char)('a' + (t & 7));
+		*q++ = (char)('1' + (t >> 4));
+		if (M_PROMO(m)) {
+			*q++ = '=';
+			*q++ = pc[M_PROMO(m)];
+		}
+	}
+	make(m);
+	if (in_check())
+		*q++ = legal88(ml) ? '+' : '#';
+	unmake();
+	*q = 0;
+}
+
+int ch_san_list(char (*out)[8], int max)
+{
+	/* the moves are copied first: working out SAN makes moves, which
+	 * writes over the history above the position */
+	static uint32_t mv[MAX_HIST];
+	int n = nhist, i;
+	for (i = 0; i < n; ++i)
+		mv[i] = hist[i].m;
+	while (nhist)
+		unmake();
+	for (i = 0; i < n; ++i) {
+		if (i < max)
+			san(mv[i], out[i]);
+		make(mv[i]);
+	}
+	return n < max ? n : max;
+}
+
 /* has this position been seen before (twice for a claim, once in search)
  * since the last capture or pawn move? */
 static int repeats(void)
@@ -675,6 +747,8 @@ int ch_status(void)
 	uint32_t ml[CH_MAX_MOVES];
 	if (!legal88(ml))
 		return in_check() ? CH_MATE : CH_STALEMATE;
+	if (nhist >= CH_MAX_PLIES)
+		return CH_DRAWLONG;
 	if (half >= 100)
 		return CH_DRAW50;
 	if (repeats() >= 2)

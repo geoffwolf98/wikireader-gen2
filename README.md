@@ -1,6 +1,6 @@
 # zimwiki: ZIM reader firmware for the Openmoko WikiReader
 
-Version 1.0.63 (released as *WikiReader Gen2*). The version and build date
+Version 1.0.64 (released as *WikiReader Gen2*). The version and build date
 are shown at the bottom of the search screen; `zimprep --version` prints
 it for the PC tool.
 
@@ -267,6 +267,7 @@ kernel.elf          grifo, the WikiReader kernel      (card/)
 init.app            zimwiki                           (card/)
 WIKIFONT.BIN        optional CJK and extra glyphs     (card/)
 ZWSTATE.DAT         empty, filled in by the app       (card/)
+CHESS.DAT           empty, the game of chess          (card/; without it games are not kept)
 MATHS/MATHS.IDX, MATHS.Z00 ..., MATHS.HIS, MATHS.EXT  (from zimprep)
 ENPEDIA/...
 ```
@@ -276,7 +277,7 @@ card. With the files from `card/` (or `device/build/card/` if you built
 them yourself):
 
 ```sh
-cp card/kernel.elf card/init.app card/WIKIFONT.BIN card/ZWSTATE.DAT ~/card/
+cp card/kernel.elf card/init.app card/WIKIFONT.BIN card/ZWSTATE.DAT card/CHESS.DAT ~/card/
 ```
 
 Format and copy (check the device name with `lsblk` first; everything on
@@ -543,6 +544,7 @@ now and then, or grifo's watchdog resets the unit after 20 s.
 * 1.0.61: Games button on the search screen (right end of the search bar, while the search is empty) with two puzzles after Simon Tatham's Portable Puzzle Collection, written afresh for the 1-bit touch screen (no code from the collection). Untangle: a planar graph of 6, 10 or 15 points, laid out round a circle; drag the points until no lines cross (crossings counted live in the top bar). Net: a tree of pipes on a 5×5, 7×7 or 9×9 grid with every tile turned; tap to turn clockwise, hold to lock (grey); tiles joined to the source are drawn solid, the rest hollow; the bar shows how many are joined. RANDOM starts a new puzzle, HISTORY goes to the game list, SEARCH leaves; "< Games" and "New" in the top bar do the same by touch. Integer only, no new state saved. New: src/games.c, games.h, tests/gamestest.c (3,000 puzzles of each made and checked solvable and unsolved at the start; 600 of each solved through the touch interface).
 * 1.0.62: Chess in Games: you (White) against a small engine written for zimwiki (src/chess.c, no code from other engines): 0x88 board, legal move generation (castling, en passant, promotion), alpha-beta with iterative deepening, principal variation search, quiescence search, a 192 KB transposition table, killer and history move ordering, check extension; evaluation by piece-square tables blended between middle and end game, bishop pair, doubled, isolated and passed pawns (cached by pawn hash) and rooks on open files; draws by stalemate, 50 moves, threefold repetition and lack of mating material. Levels: Easy (2 plies, 4,000 nodes), Medium (20,000 nodes or 6 s), Hard (80,000 nodes or 15 s), with a little evaluation noise so games differ; the watchdog is fed while it thinks and "Thinking..." shows first. About 2,750 x86 instructions per node (measured with valgrind), so roughly 4,000 to 7,000 nodes a second are expected on the WikiReader: Medium reaches 3 to 5 plies. Pieces are 24 px bitmaps made from DejaVu Sans's chess symbols by tools/mkpieces.py (src/chess_pieces.h). The game is saved to CHESS.DAT after every reply, Undo and New (8 + 2 bytes a half move, at most 500). Untested on the device so far. New: src/chess.c, chess.h, chess_pieces.h, tools/mkpieces.py, tests/chesstest.c (perft to depth 4-5 on the five standard test positions, all matching the published counts; mate, stalemate, repetition and material draws; four tactics); gamestest plays chess through the touch interface (taps, a drag, mate, Undo, a whole game).
 * 1.0.63: chess: a clearer bishop, drawn by hand in tools/mkpieces.py (DejaVu's was narrow at 24 px and its cross a 1 pixel notch): a full size mitre with a 2 pixel cross, a collar and a wide base.
+* 1.0.64: CHESS.DAT is never created by the app: making a file on the card can take long enough to trip the watchdog. The release now has a blank 1 KB CHESS.DAT (card/), and each save overwrites it in place with the same 1008 bytes, so it never grows. A card without it (one updated with init.app alone) plays as before but does not keep the game over power off; copy CHESS.DAT to the card to keep it.
 * 1.0.58: tools/sim.sh: the Favourites tab and star now show in the simulator. It reads small files from its own state folder (build/sim-state), and only WIKIFONT.BIN was copied there; each wiki's NAME.FAV is now copied in once (never over the simulator's own saved favourites), and removed if the wiki has none, as on the device. Only sim.sh changed.
 * 1.0.57: `zimprep --types INPUT.zim` lists what a ZIM holds by MIME type (entries and estimated size, biggest first) and what --recluster does with each: kept as articles or title lists, left out (pictures, video, audio, subtitles, the full text index), or kept but not used by the WikiReader, which is where any other dead weight shows up (map tiles, PDFs, scripts). It reads only the directory and the cluster list, so it takes seconds even for a 100 GB ZIM. Only zimprep changed.
 * 1.0.56: zimprep --recluster also leaves out video, audio and subtitle files (video/*, audio/*, application/ogg, text/vtt) and redirects to them, as it already did pictures. The WikiReader never showed them (the HTML converter skips video, audio, source and track), but they stayed in the .Z files: a "top 100" Wikipedia ZIM gave 282 MB of which 269 MB was WebM video and 10 MB Ogg audio, for about 5 MB of text. zimprep reports how many it left out. `--add-pictures` still accepts a wiki made by zimprep 1.0.55 or older (media kept) by trying the old numbering too. Only zimprep changed (init.app only by its version number). The test ZIM gains a video, an audio file and subtitles on the Cattle page.

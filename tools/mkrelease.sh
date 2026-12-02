@@ -33,7 +33,7 @@ command -v zip >/dev/null || { echo "install zip (sudo apt install zip)"; exit 1
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 [ $src = 1 ] && mkdir -p "$T/source"
-cp "$C/kernel.elf" "$APP" "$C/WIKIFONT.BIN" "$Z/card/ZWSTATE.DAT" "$T/"
+cp "$C/kernel.elf" "$APP" "$C/WIKIFONT.BIN" "$Z/card/ZWSTATE.DAT" "$Z/card/CHESS.DAT" "$T/"
 # placeholders zimprep did not make (wikis prepared with an older zimprep)
 for d in "$S"/*/; do
 	for f in "$d"*.IDX "$d"*.idx; do

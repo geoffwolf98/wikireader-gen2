@@ -20,7 +20,7 @@ Install
 2. Copy all the files and folders to the top (root) of the card, keeping
    the folders as they are (extract them first if you downloaded a zip).
    The card should then hold kernel.elf, init.app, WIKIFONT.BIN,
-   ZWSTATE.DAT and one folder per wiki (e.g. ENPEDIA).
+   ZWSTATE.DAT, CHESS.DAT and one folder per wiki (e.g. ENPEDIA).
 3. Eject the card safely, put it in the WikiReader and switch on.
 4. The first start of each wiki shows "Preparing" and its name for a few
    seconds. This only happens once.
@@ -30,7 +30,8 @@ Updating an existing card
 Copy only init.app (and kernel.elf and WIKIFONT.BIN if they changed) over
 the old ones. Keep ZWSTATE.DAT and the .HIS, .EXT and .FAV files in the wiki
 folders: they hold your place and history. ZWSTATE.DAT is only for a new
-card.
+card. CHESS.DAT holds your game of chess: copy it once if the card does
+not have it yet (the WikiReader cannot safely create it), then keep it.
 
 Using it
 --------

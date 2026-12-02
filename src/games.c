@@ -70,6 +70,7 @@ static struct games {
 	/* Chess */
 	int ch_ready;		/* a game is set up (new or loaded) */
 	int ch_loaded;		/* CHESS.DAT looked at */
+	int ch_file;		/* CHESS.DAT is on the card: saving may write it */
 	int ch_sel, ch_sel_new;	/* the selected square (0-63) or -1 */
 	int ch_down_sq;
 	int ch_think;		/* 1 drawn "thinking" next, 2 think now */
@@ -724,7 +725,8 @@ static int net_touch(int phase, int x, int y)
 #define HUMAN     CH_WHITE
 #define CH_FILE   "CHESS.DAT"
 #define CH_MAGIC  0x4843575au	/* "ZWCH" */
-#define CH_SAVE_MAX 500		/* half moves kept in CHESS.DAT */
+#define CH_SAVE_MAX 500		/* half moves kept in CHESS.DAT (always 1008
+				   bytes written; the blank file is 1024) */
 
 /* per level: depth, nodes, time, evaluation noise (so games differ) */
 static const struct { int depth; uint32_t nodes, ms; int noise; } ch_lv[3] = {
@@ -759,7 +761,10 @@ static void ch_save(void)
 {
 	uint8_t buf[8 + 2 * CH_SAVE_MAX];
 	int n = ch_plies(), i;
-	if (n > CH_SAVE_MAX)
+	/* the file is never created here: making a file on the card can
+	 * take long enough to trip the watchdog (see plat_save).  The
+	 * release has a blank CHESS.DAT; without it games are not kept */
+	if (!G.ch_file || n > CH_SAVE_MAX)
 		return;		/* a very long game: the start stays saved */
 	memset(buf, 0, sizeof(buf));
 	zw_wr32(buf, CH_MAGIC);
@@ -780,6 +785,8 @@ static void ch_load(void)
 	ch_init();
 	if (plat_load_max(CH_FILE, 8 + 2 * CH_SAVE_MAX, &buf, &len) != 0)
 		return;
+	/* big enough to save into without growing it */
+	G.ch_file = len >= 8 + 2 * CH_SAVE_MAX;
 	if (len >= 8 && zw_rd32(buf) == CH_MAGIC && buf[4] == 1) {
 		int n = zw_rd16(buf + 6), i;
 		ch_new();

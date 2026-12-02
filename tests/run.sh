@@ -311,6 +311,7 @@ EOF2
 fi
 
 $B/calctest > "$T/calc.txt" 2>&1 && ok "calculator core" || { bad "calculator core"; cat "$T/calc.txt"; }
+$B/gamestest > "$T/games.txt" 2>&1 && ok "games: puzzles solvable" || { bad "games: puzzles solvable"; cat "$T/games.txt"; }
 
 # a wiki on a badly fragmented card: its file map (here ~89 KB, more than
 # the 64 KB read first) is saved and read back in full at the next start

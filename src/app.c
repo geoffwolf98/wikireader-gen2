@@ -16,6 +16,7 @@
 #include "utf8.h"
 #include "fold.h"
 #include "calc.h"
+#include "games.h"
 
 #define ROW_H       19
 #define BAR_H       20
@@ -46,9 +47,10 @@ static void tcache_clear(void);
  * down/up/down/up within a few tens of ms */
 #define BOUNCE_MS   80
 #define CALC_MAX    60	/* calculator expression length */
+#define GAMES_BTN_W 52	/* the Games button, right end of the search bar */
 #define POWER_OFF_MS (5u * 60u * 1000u)
 
-enum screen { S_MESSAGE, S_SEARCH, S_ARTICLE, S_HISTORY, S_LIBRARY, S_SECTIONS, S_CALC, S_MAP };
+enum screen { S_MESSAGE, S_SEARCH, S_ARTICLE, S_HISTORY, S_LIBRARY, S_SECTIONS, S_CALC, S_MAP, S_GAMES };
 
 typedef struct hist_item {
 	uint32_t entry;
@@ -2285,9 +2287,16 @@ static void draw_search(void)
 		fill(0, 1, 4, BAR_H - 2, WHITE);
 		gfx_rect(A.fb, SCREEN_STRIDE, SCREEN_H, 0, 0, SCREEN_W, BAR_H, BLACK);
 	} else {
+		int gx = SCREEN_W - GAMES_BTN_W;
 		fill(5, 3, 2, 14, BLACK);
-		text_clip(10, 15, SCREEN_W - 16, FONT_ITALIC,
+		text_clip(10, 15, gx - 14, FONT_ITALIC,
 			  A.have_lib ? A.lib.info.title : "Search", BLACK);
+		/* the Games button */
+		fill(gx, 0, 1, BAR_H, BLACK);
+		if (A.touching && A.pressed_key == -2)
+			fill(gx, 0, GAMES_BTN_W, BAR_H, BLACK);
+		text_centre(gx + GAMES_BTN_W / 2, 15, FONT_BOLD, "Games",
+			    A.touching && A.pressed_key == -2 ? WHITE : BLACK);
 	}
 	y = BAR_H + 1;
 	if (!A.qlen) {
@@ -3535,6 +3544,7 @@ static void draw(void)
 	case S_LIBRARY: draw_library(); break;
 	case S_CALC: draw_calc(); break;
 	case S_MAP: draw_map(); break;
+	case S_GAMES: games_draw(A.fb); break;
 	default: draw_message(); break;
 	}
 	present();
@@ -3571,6 +3581,32 @@ static void goto_search(void)
 	A.need_draw = 1;
 }
 
+/* the Games button (search screen, top right while the query is empty) */
+static int games_btn_shown(void)
+{
+	return A.screen == S_SEARCH && !A.qlen;
+}
+
+static void games_enter(void)
+{
+	A.kb_visible = 1;	/* the search screen comes back as it was */
+	A.screen = S_GAMES;
+	A.toolbar = 0;
+	A.vel = 0;
+	games_open(plat_ms() ^ A.seed);
+	A.need_draw = 1;
+}
+
+static void games_result(int r)
+{
+	if (r & GAMES_LEAVE) {
+		A.screen = S_SEARCH;
+		A.kb_visible = 1;
+		A.need_draw = 1;
+	} else if (r & GAMES_REDRAW)
+		A.need_draw = 1;
+}
+
 static void button(int code)
 {
 	if (!A.have_lib && code != BTN_POWER)
@@ -3580,6 +3616,10 @@ static void button(int code)
 	A.mvx = A.mvy = 0;
 	if (A.find)
 		find_close();
+	if (A.screen == S_GAMES && code != BTN_POWER) {
+		games_result(games_button(code));
+		return;
+	}
 	if (A.screen == S_CALC && (code == BTN_SEARCH || code == BTN_HISTORY)) {
 		/* leave the calculator: HISTORY back to where you were,
 		 * SEARCH to the search screen */
@@ -3627,6 +3667,15 @@ static void touch_down(int x, int y)
 	A.map_x0 = A.map_x;
 	A.map_y0 = A.map_y;
 	A.mvx = A.mvy = 0;
+	if (A.screen == S_GAMES) {
+		games_result(games_touch(GT_DOWN, x, y, plat_ms()));
+		return;
+	}
+	if (games_btn_shown() && y < BAR_H && x >= SCREEN_W - GAMES_BTN_W) {
+		A.pressed_key = -2;	/* the Games button */
+		A.need_draw = 1;
+		return;
+	}
 	switch (A.screen) {
 	case S_CALC:
 		A.pressed_key = calc_key_at(x, y);
@@ -3707,6 +3756,17 @@ static void touch_move(int x, int y)
 	uint32_t now = plat_ms();
 	if (!A.touching)
 		return;
+	if (A.screen == S_GAMES) {
+		games_result(games_touch(GT_MOVE, x, y, now));
+		return;
+	}
+	if (A.pressed_key == -2) {
+		if (y >= BAR_H + 8 || x < SCREEN_W - GAMES_BTN_W - 8) {
+			A.pressed_key = -1;	/* slid off the Games button */
+			A.need_draw = 1;
+		}
+		return;
+	}
 	if (!A.dragging && (y - A.ty0 > DRAG_START || A.ty0 - y > DRAG_START ||
 			    x - A.tx0 > DRAG_START * 2 || A.tx0 - x > DRAG_START * 2)) {
 		if ((A.screen == S_SEARCH || A.screen == S_CALC || A.screen == S_ARTICLE) && A.pressed_key >= 0) {
@@ -3811,6 +3871,15 @@ static void touch_up(int x, int y)
 	A.pressed_key = -1;
 	A.need_draw = 1;
 
+	if (A.screen == S_GAMES) {
+		games_result(games_touch(GT_UP, x, y, plat_ms()));
+		return;
+	}
+	if (key == -2) {
+		if (games_btn_shown())
+			games_enter();
+		return;
+	}
 	switch (A.screen) {
 	case S_MAP:
 		if (was_drag) {
@@ -4056,6 +4125,8 @@ void app_event(const void *ev)
 		break;
 	}
 	case PE_KEY:
+		if (A.screen == S_GAMES)
+			break;
 		if (A.screen == S_CALC) {
 			/* PC keyboard (simulator, scripted tests) */
 			int k = e->code;
@@ -4142,7 +4213,7 @@ static int button_settling(void)
 
 static int animating(void)
 {
-	return A.vel != 0 || A.mvx != 0 || A.mvy != 0 || A.map_flash || A.hist_down || A.rnd_down || button_settling() || (A.touching && A.pressed_key >= 0 &&
+	return (A.screen == S_GAMES && games_awake()) || A.vel != 0 || A.mvx != 0 || A.mvy != 0 || A.map_flash || A.hist_down || A.rnd_down || button_settling() || (A.touching && A.pressed_key >= 0 &&
 			      keys[A.pressed_key].code == K_BS && (A.screen == S_SEARCH || A.screen == S_ARTICLE)) ||
 	       (A.find && A.find_dirty);
 }
@@ -4150,6 +4221,8 @@ static int animating(void)
 static void tick(void)
 {
 	uint32_t now = plat_ms();
+	if (A.screen == S_GAMES)
+		games_result(games_tick(now));
 	if (A.map_flash && (A.screen != S_MAP || now - A.map_flash_ms >= 250)) {
 		A.map_flash = 0;
 		A.need_draw = 1;
@@ -4600,6 +4673,9 @@ void app_describe(char *out, int cap)
 			     A.calc_rad ? " rad" : "", A.calc_2nd ? " 2nd" : "");
 		break;
 	}
+	case S_GAMES:
+		games_describe(tmp, (int)sizeof(tmp));
+		break;
 	case S_MESSAGE:
 		n = snprintf(tmp, sizeof(tmp), "message \"%s\" \"%s\"", A.msg_title, A.nmsg ? A.msg[0] : "");
 		break;

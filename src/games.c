@@ -1,0 +1,909 @@
+/*
+ * zimwiki - games: Untangle and Net (see games.h)
+ *
+ * Untangle: a planar graph drawn with its points shuffled round a
+ * circle.  Drag the points until no two lines cross.
+ *
+ * Net: a tree of pipes on a grid, every tile turned at random.  Tap a
+ * tile to turn it clockwise, hold it to lock it.  Solved when every
+ * tile is joined to the source in the middle with no loose ends.
+ *
+ * Integers only (the WikiReader has no FPU), no printf on the device.
+ */
+#include <stdio.h>
+#include "games.h"
+#include "gfx.h"
+#include "font.h"
+#include "plat.h"
+
+#define GBAR      18		/* top bar */
+#define HOLD_MS   500		/* Net: held this long locks a tile */
+#define GRAB_R    18		/* Untangle: a touch this close takes a point */
+
+#define UT_MAX    20		/* points */
+#define UE_MAX    64		/* lines */
+#define NET_MAX   9		/* grid side */
+
+enum { GM_MENU, GM_UNTANGLE, GM_NET };
+
+static const int ut_sizes[3] = { 6, 10, 15 };
+static const int net_sizes[3] = { 5, 7, 9 };
+
+/* Net directions: bit 0 right, 1 up, 2 left, 3 down */
+static const int ndx[4] = { 1, 0, -1, 0 };
+static const int ndy[4] = { 0, -1, 0, 1 };
+
+static struct games {
+	int mode;		/* GM_ */
+	int game;		/* the game last played (GM_UNTANGLE / GM_NET) */
+	int level[3];		/* chosen size per game, 0-2 */
+	int playing;		/* a puzzle is set up and not yet left */
+	int won, moves;
+	uint32_t rng;
+
+	/* touch */
+	int down, moved, held, pressed;	/* pressed: menu button or bar area, -1 none */
+	int tx0, ty0;
+	uint32_t down_ms;
+
+	/* Untangle */
+	int n, ne, drag, gx, gy, cross;
+	int16_t vx[UT_MAX], vy[UT_MAX];
+	int16_t sx[UT_MAX], sy[UT_MAX];	/* a solution (where they were made) */
+	uint8_t ea[UE_MAX], eb[UE_MAX];
+
+	/* Net */
+	int w, h, cs, ox, oy, live, cell;
+	uint8_t tile[NET_MAX * NET_MAX];
+	uint8_t sol[NET_MAX * NET_MAX];	/* the tiles as made */
+	uint8_t lock[NET_MAX * NET_MAX];
+	uint8_t lit[NET_MAX * NET_MAX];
+} G;
+
+/* ------------------------------------------------------------------ */
+/* helpers */
+
+static uint32_t rnd(void)
+{
+	/* xorshift32 */
+	uint32_t x = G.rng ? G.rng : 0x2545f491u;
+	x ^= x << 13;
+	x ^= x >> 17;
+	x ^= x << 5;
+	G.rng = x;
+	return x;
+}
+
+static int rnd_n(int n)
+{
+	return (int)((rnd() >> 8) % (uint32_t)n);
+}
+
+/* "123" into out, returns the end */
+static char *put_int(char *out, int v)
+{
+	char t[12];
+	int k = 0;
+	if (v < 0) {
+		*out++ = '-';
+		v = -v;
+	}
+	do {
+		t[k++] = (char)('0' + v % 10);
+		v /= 10;
+	} while (v);
+	while (k)
+		*out++ = t[--k];
+	*out = 0;
+	return out;
+}
+
+static char *put_str(char *out, const char *s)
+{
+	while (*s)
+		*out++ = *s++;
+	*out = 0;
+	return out;
+}
+
+/* ------------------------------------------------------------------ */
+/* drawing */
+
+static uint8_t *F;
+
+static void px(int x, int y, int c)
+{
+	uint8_t m, *d;
+	if (x < 0 || y < 0 || x >= SCREEN_W || y >= SCREEN_H)
+		return;
+	d = F + y * SCREEN_STRIDE + (x >> 3);
+	m = (uint8_t)(0x80 >> (x & 7));
+	if (c == BLACK)
+		*d |= m;
+	else
+		*d &= (uint8_t)~m;
+}
+
+static void fill(int x, int y, int w, int h, int c)
+{
+	if (w > 0 && h > 0)
+		gfx_fill(F, SCREEN_STRIDE, SCREEN_H, x, y, w, h, c);
+}
+
+static void rect(int x, int y, int w, int h)
+{
+	gfx_rect(F, SCREEN_STRIDE, SCREEN_H, x, y, w, h, BLACK);
+}
+
+static void line(int x0, int y0, int x1, int y1, int thick)
+{
+	int dx = x1 > x0 ? x1 - x0 : x0 - x1, sx = x0 < x1 ? 1 : -1;
+	int dy = y1 > y0 ? y0 - y1 : y1 - y0, sy = y0 < y1 ? 1 : -1;
+	int err = dx + dy;
+	for (;;) {
+		px(x0, y0, BLACK);
+		if (thick) {
+			px(x0 + 1, y0, BLACK);
+			px(x0, y0 + 1, BLACK);
+			px(x0 + 1, y0 + 1, BLACK);
+		}
+		if (x0 == x1 && y0 == y1)
+			break;
+		{
+			int e2 = 2 * err;
+			if (e2 >= dy) {
+				err += dy;
+				x0 += sx;
+			}
+			if (e2 <= dx) {
+				err += dx;
+				y0 += sy;
+			}
+		}
+	}
+}
+
+/* a filled disc (c BLACK or WHITE) */
+static void disc(int cx, int cy, int r, int c)
+{
+	int y;
+	for (y = -r; y <= r; ++y) {
+		int x = 0;
+		while ((x + 1) * (x + 1) + y * y <= r * r + r)
+			x++;
+		fill(cx - x, cy + y, 2 * x + 1, 1, c);
+	}
+}
+
+static int text(int x, int base, int f, const char *s, int c)
+{
+	return font_draw(F, SCREEN_STRIDE, SCREEN_H, x, base, f, s, strlen(s), c);
+}
+
+static void text_centre(int cx, int base, int f, const char *s, int c)
+{
+	text(cx - font_width(f, s, strlen(s)) / 2, base, f, s, c);
+}
+
+static void text_right(int xr, int base, int f, const char *s, int c)
+{
+	text(xr - font_width(f, s, strlen(s)), base, f, s, c);
+}
+
+/* the top bar: "< Games" or "< Back" on the left, a title in the
+ * middle and "New" on the right (in a game) */
+#define BAR_LEFT_W  58
+#define BAR_RIGHT_X 196
+static void bar(const char *left, const char *mid, const char *right)
+{
+	fill(0, 0, SCREEN_W, GBAR, WHITE);
+	gfx_fill(F, SCREEN_STRIDE, SCREEN_H, 0, GBAR - 1, SCREEN_W, 1, BLACK);
+	if (G.pressed == 100)
+		fill(0, 0, BAR_LEFT_W, GBAR - 1, BLACK);
+	if (G.pressed == 101 && right)
+		fill(BAR_RIGHT_X, 0, SCREEN_W - BAR_RIGHT_X, GBAR - 1, BLACK);
+	{
+		/* a small left pointing triangle and the label */
+		int i, c = G.pressed == 100 ? WHITE : BLACK;
+		for (i = 0; i < 5; ++i)
+			fill(4 + i, 9 - i, 1, 2 * i + 1, c);
+		text(12, 13, FONT_BOLD, left, c);
+	}
+	text_centre(126, 13, FONT_BOLD, mid, BLACK);
+	if (right)
+		text_right(SCREEN_W - 6, 13, FONT_BOLD, right, G.pressed == 101 ? WHITE : BLACK);
+}
+
+/* ------------------------------------------------------------------ */
+/* Untangle */
+
+#define UT_X0 10
+#define UT_X1 (SCREEN_W - 11)
+#define UT_Y0 (GBAR + 9)
+#define UT_Y1 (SCREEN_H - 10)
+
+static int orient(int ax, int ay, int bx, int by, int cx, int cy)
+{
+	int32_t v = (int32_t)(bx - ax) * (cy - ay) - (int32_t)(by - ay) * (cx - ax);
+	return v > 0 ? 1 : v < 0 ? -1 : 0;
+}
+
+/* c on the segment a-b (given they are in line) */
+static int on_seg(int ax, int ay, int bx, int by, int cx, int cy)
+{
+	return cx >= ZW_MIN(ax, bx) && cx <= ZW_MAX(ax, bx) &&
+	       cy >= ZW_MIN(ay, by) && cy <= ZW_MAX(ay, by);
+}
+
+/* lines a-b and c-d cross (lines sharing a point do not, unless
+ * they lie along each other) */
+static int seg_cross(const int16_t *x, const int16_t *y, int a, int b, int c, int d)
+{
+	int o1, o2, o3, o4;
+	if (a == c || a == d || b == c || b == d) {
+		/* shared point: only overlapping in line counts */
+		int s = (a == c || a == d) ? a : b;
+		int p = s == a ? b : a, q = (c == s) ? d : c;
+		if (orient(x[s], y[s], x[p], y[p], x[q], y[q]) != 0)
+			return 0;
+		/* in line: they overlap if p and q are on the same side of s */
+		return ((x[p] - x[s]) * (x[q] - x[s]) + (y[p] - y[s]) * (y[q] - y[s])) > 0;
+	}
+	o1 = orient(x[a], y[a], x[b], y[b], x[c], y[c]);
+	o2 = orient(x[a], y[a], x[b], y[b], x[d], y[d]);
+	o3 = orient(x[c], y[c], x[d], y[d], x[a], y[a]);
+	o4 = orient(x[c], y[c], x[d], y[d], x[b], y[b]);
+	if (o1 * o2 < 0 && o3 * o4 < 0)
+		return 1;
+	if (!o1 && on_seg(x[a], y[a], x[b], y[b], x[c], y[c])) return 1;
+	if (!o2 && on_seg(x[a], y[a], x[b], y[b], x[d], y[d])) return 1;
+	if (!o3 && on_seg(x[c], y[c], x[d], y[d], x[a], y[a])) return 1;
+	if (!o4 && on_seg(x[c], y[c], x[d], y[d], x[b], y[b])) return 1;
+	return 0;
+}
+
+static int ut_count(void)
+{
+	int i, j, n = 0;
+	for (i = 0; i < G.ne; ++i)
+		for (j = i + 1; j < G.ne; ++j)
+			n += seg_cross(G.vx, G.vy, G.ea[i], G.eb[i], G.ea[j], G.eb[j]);
+	return n;
+}
+
+/* does edge i cross any other edge? */
+static int ut_edge_crossed(int i)
+{
+	int j;
+	for (j = 0; j < G.ne; ++j)
+		if (j != i && seg_cross(G.vx, G.vy, G.ea[i], G.eb[i], G.ea[j], G.eb[j]))
+			return 1;
+	return 0;
+}
+
+static void ut_new(void)
+{
+	int n = ut_sizes[G.level[0]], i, j, k, tries;
+	uint8_t deg[UT_MAX];
+	struct { int32_t key; uint8_t a, b; } pr[UT_MAX * (UT_MAX - 1) / 2];
+	int np = 0;
+
+	G.n = n;
+	/* points scattered with some room between them (closer if they
+	 * will not fit) */
+	for (i = 0; i < n; ++i) {
+		int ok = 0;
+		for (tries = 0; tries < 400 && !ok; ++tries) {
+			int md = tries < 200 ? 34 : tries < 300 ? 24 : 14;
+			G.vx[i] = (int16_t)(UT_X0 + 6 + rnd_n(UT_X1 - UT_X0 - 12));
+			G.vy[i] = (int16_t)(UT_Y0 + 6 + rnd_n(UT_Y1 - UT_Y0 - 12));
+			ok = 1;
+			for (j = 0; j < i && ok; ++j) {
+				int dx = G.vx[i] - G.vx[j], dy = G.vy[i] - G.vy[j];
+				if (dx * dx + dy * dy < md * md)
+					ok = 0;
+			}
+		}
+	}
+	/* every pair, shortest first (with some shake so it is not a
+	 * plain triangulation) */
+	for (i = 0; i < n; ++i)
+		for (j = i + 1; j < n; ++j) {
+			int dx = G.vx[i] - G.vx[j], dy = G.vy[i] - G.vy[j];
+			int32_t d = dx * dx + dy * dy;
+			pr[np].key = d + (int32_t)rnd_n((int)(d / 2 + 1));
+			pr[np].a = (uint8_t)i;
+			pr[np].b = (uint8_t)j;
+			np++;
+		}
+	for (i = 1; i < np; ++i) {	/* insertion sort: at most 190 */
+		k = i;
+		while (k > 0 && pr[k - 1].key > pr[k].key) {
+			int32_t t = pr[k].key;
+			uint8_t ta = pr[k].a, tb = pr[k].b;
+			pr[k].key = pr[k - 1].key; pr[k].a = pr[k - 1].a; pr[k].b = pr[k - 1].b;
+			pr[k - 1].key = t; pr[k - 1].a = ta; pr[k - 1].b = tb;
+			k--;
+		}
+	}
+	/* add each line that crosses none already there, at most four
+	 * lines to a point: a planar graph, so a solution exists */
+	memset(deg, 0, sizeof(deg));
+	G.ne = 0;
+	for (k = 0; k < np && G.ne < UE_MAX; ++k) {
+		int a = pr[k].a, b = pr[k].b, bad = 0;
+		if (deg[a] >= 4 || deg[b] >= 4)
+			continue;
+		for (j = 0; j < G.ne && !bad; ++j)
+			bad = seg_cross(G.vx, G.vy, a, b, G.ea[j], G.eb[j]);
+		/* nor passing over another point */
+		for (j = 0; j < n && !bad; ++j)
+			if (j != a && j != b &&
+			    orient(G.vx[a], G.vy[a], G.vx[b], G.vy[b], G.vx[j], G.vy[j]) == 0 &&
+			    on_seg(G.vx[a], G.vy[a], G.vx[b], G.vy[b], G.vx[j], G.vy[j]))
+				bad = 1;
+		if (bad)
+			continue;
+		G.ea[G.ne] = (uint8_t)a;
+		G.eb[G.ne] = (uint8_t)b;
+		G.ne++;
+		deg[a]++;
+		deg[b]++;
+	}
+	memcpy(G.sx, G.vx, sizeof(G.sx));
+	memcpy(G.sy, G.vy, sizeof(G.sy));
+	/* shuffle the points round a circle until some lines cross */
+	for (tries = 0; tries < 50; ++tries) {
+		uint8_t ord[UT_MAX];
+		static const int16_t cs16[16][2] = {	/* cos, sin * 1024 for 0..15/16 turns */
+			{1024, 0}, {946, 392}, {724, 724}, {392, 946}, {0, 1024}, {-392, 946},
+			{-724, 724}, {-946, 392}, {-1024, 0}, {-946, -392}, {-724, -724},
+			{-392, -946}, {0, -1024}, {392, -946}, {724, -724}, {946, -392} };
+		int cx = SCREEN_W / 2, cy = (UT_Y0 + UT_Y1) / 2, r = (UT_Y1 - UT_Y0) / 2;
+		for (i = 0; i < n; ++i)
+			ord[i] = (uint8_t)i;
+		for (i = n - 1; i > 0; --i) {
+			j = rnd_n(i + 1);
+			k = ord[i]; ord[i] = ord[j]; ord[j] = (uint8_t)k;
+		}
+		for (i = 0; i < n; ++i) {
+			/* position i of n round the circle: interpolate the
+			 * 16 point table (good enough for spacing) */
+			int a = i * 16 * 64 / n, s = a >> 6, f = a & 63;
+			int c0 = cs16[s][0], s0 = cs16[s][1];
+			int c1 = cs16[(s + 1) & 15][0], s1 = cs16[(s + 1) & 15][1];
+			int c = c0 + (c1 - c0) * f / 64, sn = s0 + (s1 - s0) * f / 64;
+			G.vx[ord[i]] = (int16_t)(cx + c * r / 1024);
+			G.vy[ord[i]] = (int16_t)(cy - sn * r / 1024);
+		}
+		if (ut_count() > 0)
+			break;
+	}
+	G.cross = ut_count();
+	G.drag = -1;
+}
+
+static void ut_draw(void)
+{
+	char t[40], *p;
+	int i;
+	p = put_str(t, "Crossings ");
+	put_int(p, G.cross);
+	bar("Games", G.won ? "Solved!" : t, "New");
+	for (i = 0; i < G.ne; ++i) {
+		int a = G.ea[i], b = G.eb[i];
+		line(G.vx[a], G.vy[a], G.vx[b], G.vy[b],
+		     G.drag >= 0 && (a == G.drag || b == G.drag));
+	}
+	for (i = 0; i < G.n; ++i) {
+		if (i == G.drag) {
+			disc(G.vx[i], G.vy[i], 8, BLACK);
+			disc(G.vx[i], G.vy[i], 6, WHITE);
+			disc(G.vx[i], G.vy[i], 3, BLACK);
+		} else {
+			disc(G.vx[i], G.vy[i], 5, WHITE);
+			disc(G.vx[i], G.vy[i], 4, BLACK);
+		}
+	}
+	if (G.won) {
+		p = put_str(t, "Solved in ");
+		p = put_int(p, G.moves);
+		put_str(p, G.moves == 1 ? " move" : " moves");
+		fill(30, SCREEN_H - 30, SCREEN_W - 60, 24, WHITE);
+		rect(30, SCREEN_H - 30, SCREEN_W - 60, 24);
+		text_centre(SCREEN_W / 2, SCREEN_H - 13, FONT_BOLD, t, BLACK);
+	}
+	(void)ut_edge_crossed;
+}
+
+static int ut_touch(int phase, int x, int y)
+{
+	int i;
+	if (phase == GT_DOWN) {
+		int best = -1, bd = GRAB_R * GRAB_R + 1;
+		if (G.won)
+			return 0;
+		for (i = 0; i < G.n; ++i) {
+			int dx = G.vx[i] - x, dy = G.vy[i] - y, d = dx * dx + dy * dy;
+			if (d < bd) {
+				bd = d;
+				best = i;
+			}
+		}
+		G.drag = best;
+		if (best >= 0) {
+			G.gx = G.vx[best] - x;
+			G.gy = G.vy[best] - y;
+		}
+		return GAMES_REDRAW;
+	}
+	if (G.drag < 0)
+		return 0;
+	x += G.gx;
+	y += G.gy;
+	G.vx[G.drag] = (int16_t)ZW_MAX(UT_X0, ZW_MIN(UT_X1, x));
+	G.vy[G.drag] = (int16_t)ZW_MAX(UT_Y0, ZW_MIN(UT_Y1, y));
+	G.cross = ut_count();
+	if (phase == GT_UP) {
+		if (G.moved)
+			G.moves++;
+		G.drag = -1;
+		if (!G.cross)
+			G.won = 1;
+	}
+	return GAMES_REDRAW;
+}
+
+/* ------------------------------------------------------------------ */
+/* Net */
+
+static int cw(int t)
+{
+	return ((t >> 1) | (t << 3)) & 15;
+}
+
+static int net_bits(int t)
+{
+	return (t & 1) + ((t >> 1) & 1) + ((t >> 2) & 1) + ((t >> 3) & 1);
+}
+
+/* which tiles are joined to the source; 1 if solved */
+static int net_light(void)
+{
+	int q[NET_MAX * NET_MAX], qh = 0, qt = 0, i, loose = 0;
+	int s = (G.h / 2) * G.w + G.w / 2;
+	memset(G.lit, 0, sizeof(G.lit));
+	G.lit[s] = 1;
+	q[qt++] = s;
+	while (qh < qt) {
+		int c = q[qh++], x = c % G.w, y = c / G.w, d;
+		for (d = 0; d < 4; ++d) {
+			int nx = x + ndx[d], ny = y + ndy[d], nc;
+			if (!(G.tile[c] & (1 << d)))
+				continue;
+			if (nx < 0 || ny < 0 || nx >= G.w || ny >= G.h) {
+				loose = 1;
+				continue;
+			}
+			nc = ny * G.w + nx;
+			if (!(G.tile[nc] & (1 << ((d + 2) & 3)))) {
+				loose = 1;
+				continue;
+			}
+			if (!G.lit[nc]) {
+				G.lit[nc] = 1;
+				q[qt++] = nc;
+			}
+		}
+	}
+	G.live = qt;
+	(void)i;
+	return !loose && qt == G.w * G.h;
+}
+
+static void net_new(void)
+{
+	int w = net_sizes[G.level[1]], n = w * w, i, tries;
+	struct { uint8_t c, d; } fr[NET_MAX * NET_MAX * 4];
+	uint8_t in[NET_MAX * NET_MAX];
+	int nf = 0, s;
+
+	G.w = G.h = w;
+	G.cs = ZW_MIN((SCREEN_H - GBAR - 1) / w, SCREEN_W / w);
+	G.ox = (SCREEN_W - w * G.cs) / 2;
+	G.oy = GBAR + 1 + (SCREEN_H - GBAR - 1 - w * G.cs) / 2;
+	memset(G.tile, 0, sizeof(G.tile));
+	memset(G.lock, 0, sizeof(G.lock));
+	memset(in, 0, sizeof(in));
+	/* a random spanning tree, grown from the middle */
+	s = (w / 2) * w + w / 2;
+	in[s] = 1;
+	for (i = 0; i < 4; ++i) {
+		fr[nf].c = (uint8_t)s;
+		fr[nf].d = (uint8_t)i;
+		nf++;
+	}
+	while (nf) {
+		int k = rnd_n(nf), c = fr[k].c, d = fr[k].d;
+		int x = c % w + ndx[d], y = c / w + ndy[d], nc;
+		fr[k] = fr[--nf];
+		if (x < 0 || y < 0 || x >= w || y >= w)
+			continue;
+		nc = y * w + x;
+		if (in[nc])
+			continue;
+		/* no four way joins: a cross can never be turned wrong, so
+		 * it is a free tile */
+		if (net_bits(G.tile[c]) >= 3)
+			continue;
+		in[nc] = 1;
+		G.tile[c] |= (uint8_t)(1 << d);
+		G.tile[nc] |= (uint8_t)(1 << ((d + 2) & 3));
+		for (i = 0; i < 4; ++i) {
+			fr[nf].c = (uint8_t)nc;
+			fr[nf].d = (uint8_t)i;
+			nf++;
+		}
+	}
+	/* a tile left out (every neighbour full): join it to any
+	 * neighbour in the tree, even if that makes a cross */
+	for (i = 0; i < n; ++i)
+		if (!in[i]) {
+			int d, x = i % w, y = i / w;
+			for (d = 0; d < 4; ++d) {
+				int nx = x + ndx[d], ny = y + ndy[d];
+				if (nx >= 0 && ny >= 0 && nx < w && ny < w && in[ny * w + nx]) {
+					G.tile[i] |= (uint8_t)(1 << d);
+					G.tile[ny * w + nx] |= (uint8_t)(1 << ((d + 2) & 3));
+					in[i] = 1;
+					break;
+				}
+			}
+			if (!in[i])
+				i = -1;		/* a neighbour joins later: go round again */
+		}
+	memcpy(G.sol, G.tile, sizeof(G.sol));
+	/* turn every tile at random (until it is not already solved) */
+	for (tries = 0; tries < 20; ++tries) {
+		for (i = 0; i < n; ++i) {
+			int r = rnd_n(4);
+			while (r--)
+				G.tile[i] = (uint8_t)cw(G.tile[i]);
+		}
+		if (!net_light())
+			break;
+	}
+	net_light();
+}
+
+static void net_tile(int i)
+{
+	int x = G.ox + (i % G.w) * G.cs, y = G.oy + (i / G.w) * G.cs, cs = G.cs;
+	int t = G.tile[i], lit = G.lit[i], d;
+	int th = cs / 5, cx, cy, c0;
+	int src = i == (G.h / 2) * G.w + G.w / 2;
+	if (th < 4)
+		th = 4;
+	if (th & 1)
+		th++;
+	cx = x + cs / 2;
+	cy = y + cs / 2;
+	c0 = th / 2;
+	/* locked: a light grey (one pixel in four) */
+	if (G.lock[i]) {
+		int yy, xx;
+		for (yy = y + 1; yy < y + cs; yy += 2)
+			for (xx = x + 1 + ((yy >> 1) & 1); xx < x + cs; xx += 2)
+				px(xx, yy, BLACK);
+	}
+	/* the pipe: black arms, then hollowed out unless lit */
+	for (d = 0; d < 4; ++d) {
+		if (!(t & (1 << d)))
+			continue;
+		if (d == 0) fill(cx - c0, cy - c0, x + cs - (cx - c0), th, BLACK);
+		if (d == 2) fill(x, cy - c0, cx + c0 - x, th, BLACK);
+		if (d == 1) fill(cx - c0, y, th, cy + c0 - y, BLACK);
+		if (d == 3) fill(cx - c0, cy - c0, th, y + cs - (cy - c0), BLACK);
+	}
+	if (!lit) {
+		for (d = 0; d < 4; ++d) {
+			if (!(t & (1 << d)))
+				continue;
+			if (d == 0) fill(cx - c0 + 1, cy - c0 + 1, x + cs - (cx - c0) - 1, th - 2, WHITE);
+			if (d == 2) fill(x, cy - c0 + 1, cx + c0 - x - 1, th - 2, WHITE);
+			if (d == 1) fill(cx - c0 + 1, y, th - 2, cy + c0 - y - 1, WHITE);
+			if (d == 3) fill(cx - c0 + 1, cy - c0 + 1, th - 2, y + cs - (cy - c0) - 1, WHITE);
+		}
+	}
+	/* an end (one arm): a box; the source: a bigger box */
+	if (src || net_bits(t) == 1) {
+		int b = src ? cs / 2 : cs / 3;
+		if (b < th + 4)
+			b = th + 4;
+		fill(cx - b / 2, cy - b / 2, b, b, BLACK);
+		if (src)
+			fill(cx - b / 2 + 3, cy - b / 2 + 3, b - 6, b - 6, WHITE),
+			fill(cx - b / 2 + 5, cy - b / 2 + 5, b - 10, b - 10, BLACK);
+		else if (!lit)
+			fill(cx - b / 2 + 1, cy - b / 2 + 1, b - 2, b - 2, WHITE);
+	}
+}
+
+static void net_draw(void)
+{
+	char t[40], *p;
+	int i, n = G.w * G.h;
+	p = put_int(t, G.live);
+	*p++ = '/';
+	put_int(p, n);
+	bar("Games", G.won ? "Solved!" : t, "New");
+	/* the grid, dotted */
+	for (i = 0; i <= G.w; ++i) {
+		int k;
+		for (k = 0; k <= G.h * G.cs; k += 2) {
+			px(G.ox + i * G.cs, G.oy + k, BLACK);
+			px(G.ox + k, G.oy + i * G.cs, BLACK);
+		}
+	}
+	for (i = 0; i < n; ++i)
+		net_tile(i);
+	if (G.cell >= 0 && G.down && !G.held) {
+		int x = G.ox + (G.cell % G.w) * G.cs, y = G.oy + (G.cell / G.w) * G.cs;
+		rect(x + 1, y + 1, G.cs - 1, G.cs - 1);
+	}
+	if (G.won) {
+		p = put_str(t, "Solved in ");
+		p = put_int(p, G.moves);
+		put_str(p, G.moves == 1 ? " move" : " moves");
+		fill(30, SCREEN_H / 2 - 12, SCREEN_W - 60, 24, WHITE);
+		rect(30, SCREEN_H / 2 - 12, SCREEN_W - 60, 24);
+		text_centre(SCREEN_W / 2, SCREEN_H / 2 + 5, FONT_BOLD, t, BLACK);
+	}
+}
+
+static int net_cell(int x, int y)
+{
+	if (x < G.ox || y < G.oy || x >= G.ox + G.w * G.cs || y >= G.oy + G.h * G.cs)
+		return -1;
+	return ((y - G.oy) / G.cs) * G.w + (x - G.ox) / G.cs;
+}
+
+static int net_touch(int phase, int x, int y)
+{
+	int c = net_cell(x, y);
+	if (phase == GT_DOWN) {
+		G.cell = G.won ? -1 : c;
+		return GAMES_REDRAW;
+	}
+	if (phase == GT_MOVE) {
+		if (c != G.cell && G.cell >= 0) {
+			G.cell = -1;	/* slid off: nothing happens */
+			return GAMES_REDRAW;
+		}
+		return 0;
+	}
+	/* up */
+	if (G.cell >= 0 && c == G.cell && !G.held && !G.lock[c]) {
+		G.tile[c] = (uint8_t)cw(G.tile[c]);
+		G.moves++;
+		if (net_light())
+			G.won = 1;
+	}
+	G.cell = -1;
+	return GAMES_REDRAW;
+}
+
+/* ------------------------------------------------------------------ */
+/* the picker */
+
+#define MB_W   72
+#define MB_H   26
+#define MB_X(i) (8 + (i) * (MB_W + 4))
+static const int mb_y[2] = { 56, 128 };
+
+static int menu_button(int x, int y)
+{
+	int g, i;
+	for (g = 0; g < 2; ++g)
+		for (i = 0; i < 3; ++i)
+			if (x >= MB_X(i) && x < MB_X(i) + MB_W && y >= mb_y[g] && y < mb_y[g] + MB_H)
+				return g * 3 + i;
+	return -1;
+}
+
+static void menu_draw(void)
+{
+	static const char *const names[2] = { "Untangle", "Net" };
+	static const char *const help[2] = {
+		"Drag the dots until no lines cross",
+		"Turn tiles to join them all to the middle" };
+	int g, i;
+	bar("Back", "Games", NULL);
+	for (g = 0; g < 2; ++g) {
+		text(8, mb_y[g] - 18, FONT_TITLE, names[g], BLACK);
+		text(8, mb_y[g] - 4, FONT_SMALL, help[g], BLACK);
+		for (i = 0; i < 3; ++i) {
+			char t[16], *p;
+			int on = G.pressed == g * 3 + i;
+			if (g == 0) {
+				p = put_int(t, ut_sizes[i]);
+				put_str(p, " dots");
+			} else {
+				p = put_int(t, net_sizes[i]);
+				p = put_str(p, " \xc3\x97 ");
+				put_int(p, net_sizes[i]);
+			}
+			if (on)
+				fill(MB_X(i), mb_y[g], MB_W, MB_H, BLACK);
+			rect(MB_X(i), mb_y[g], MB_W, MB_H);
+			if (G.level[g] == i && !on)
+				rect(MB_X(i) + 1, mb_y[g] + 1, MB_W - 2, MB_H - 2);
+			text_centre(MB_X(i) + MB_W / 2, mb_y[g] + 18, FONT_TEXT, t, on ? WHITE : BLACK);
+		}
+	}
+	text_centre(SCREEN_W / 2, SCREEN_H - 20, FONT_SMALL,
+		    "In a game:  RANDOM  new puzzle", BLACK);
+	text_centre(SCREEN_W / 2, SCREEN_H - 7, FONT_SMALL,
+		    "HISTORY  this list    SEARCH  leave", BLACK);
+}
+
+static void start(int game, int level)
+{
+	G.game = game;
+	if (level >= 0)
+		G.level[game == GM_NET] = level;
+	G.mode = game;
+	G.won = 0;
+	G.moves = 0;
+	G.cell = -1;
+	G.drag = -1;
+	G.playing = 1;
+	if (game == GM_NET)
+		net_new();
+	else
+		ut_new();
+}
+
+/* ------------------------------------------------------------------ */
+/* the interface */
+
+void games_open(uint32_t seed)
+{
+	G.rng ^= seed | 1;
+	rnd();
+	G.down = 0;
+	G.pressed = -1;
+	if (!G.game)
+		G.game = GM_UNTANGLE, G.level[0] = 1, G.level[1] = 0;
+	/* back into an unfinished puzzle; otherwise the list */
+	G.mode = G.playing && !G.won ? G.game : GM_MENU;
+}
+
+void games_draw(uint8_t *fb)
+{
+	F = fb;
+	memset(fb, 0, SCREEN_H * SCREEN_STRIDE);
+	if (G.mode == GM_UNTANGLE)
+		ut_draw();
+	else if (G.mode == GM_NET)
+		net_draw();
+	else
+		menu_draw();
+}
+
+int games_touch(int phase, int x, int y, uint32_t ms)
+{
+	int r = 0;
+	if (phase == GT_DOWN) {
+		G.down = 1;
+		G.moved = 0;
+		G.held = 0;
+		G.tx0 = x;
+		G.ty0 = y;
+		G.down_ms = ms;
+		G.pressed = -1;
+		if (y < GBAR && x < BAR_LEFT_W)
+			G.pressed = 100;
+		else if (y < GBAR && x >= BAR_RIGHT_X && G.mode != GM_MENU)
+			G.pressed = 101;
+		else if (G.mode == GM_MENU)
+			G.pressed = menu_button(x, y);
+		if (G.pressed >= 0 || G.mode == GM_MENU)
+			return GAMES_REDRAW;
+	} else {
+		if (!G.down)
+			return 0;
+		if (x - G.tx0 > 6 || G.tx0 - x > 6 || y - G.ty0 > 6 || G.ty0 - y > 6)
+			G.moved = 1;
+		if (G.pressed >= 0) {
+			/* a button: pressed while the finger stays on it */
+			int on = G.pressed == 100 ? (y < GBAR + 8 && x < BAR_LEFT_W + 8) :
+				 G.pressed == 101 ? (y < GBAR + 8 && x >= BAR_RIGHT_X - 8) :
+				 menu_button(x, y) == G.pressed;
+			if (phase == GT_UP) {
+				int p = G.pressed;
+				G.pressed = -1;
+				G.down = 0;
+				if (!on)
+					return GAMES_REDRAW;
+				if (p == 100) {
+					if (G.mode == GM_MENU)
+						return GAMES_LEAVE;
+					G.mode = GM_MENU;
+				} else if (p == 101) {
+					start(G.game, -1);
+				} else {
+					start(p < 3 ? GM_UNTANGLE : GM_NET, p % 3);
+				}
+				return GAMES_REDRAW;
+			}
+			if (!on) {
+				G.pressed = -1;
+				return GAMES_REDRAW;
+			}
+			return 0;
+		}
+		if (phase == GT_UP)
+			G.down = 0;
+	}
+	if (G.pressed >= 0)
+		return r;
+	if (G.mode == GM_UNTANGLE)
+		r = ut_touch(phase, x, y);
+	else if (G.mode == GM_NET)
+		r = net_touch(phase, x, y);
+	return r;
+}
+
+int games_button(int code)
+{
+	G.down = 0;
+	G.pressed = -1;
+	G.drag = -1;
+	G.cell = -1;
+	switch (code) {
+	case BTN_SEARCH:
+		return GAMES_LEAVE;
+	case BTN_HISTORY:
+		if (G.mode == GM_MENU)
+			return GAMES_LEAVE;
+		G.mode = GM_MENU;
+		return GAMES_REDRAW;
+	case BTN_RANDOM:
+		start(G.game, -1);
+		return GAMES_REDRAW;
+	}
+	return 0;
+}
+
+int games_tick(uint32_t ms)
+{
+	/* Net: a tile held still locks (or unlocks) */
+	if (G.mode == GM_NET && G.down && !G.held && !G.moved && G.cell >= 0 &&
+	    ms - G.down_ms >= HOLD_MS) {
+		G.held = 1;
+		G.lock[G.cell] ^= 1;
+		return GAMES_REDRAW;
+	}
+	return 0;
+}
+
+int games_awake(void)
+{
+	return G.mode == GM_NET && G.down && !G.held && G.cell >= 0;
+}
+
+void games_describe(char *out, int cap)
+{
+	int i, nl = 0;
+	if (G.mode == GM_UNTANGLE)
+		snprintf(out, (size_t)cap, "untangle n=%d lines=%d crossings=%d moves=%d%s",
+			 G.n, G.ne, G.cross, G.moves, G.won ? " won" : "");
+	else if (G.mode == GM_NET) {
+		for (i = 0; i < G.w * G.h; ++i)
+			nl += G.lock[i];
+		snprintf(out, (size_t)cap, "net %dx%d lit=%d/%d moves=%d locked=%d%s",
+			 G.w, G.h, G.live, G.w * G.h, G.moves, nl, G.won ? " won" : "");
+	} else
+		snprintf(out, (size_t)cap, "games menu");
+}

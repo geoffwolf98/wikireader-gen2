@@ -2268,16 +2268,17 @@ static void key_press(int code)
 }
 
 /* per cell millivolts against percent, for alkaline cells under a
- * light load: flat near 1.0 V, full above 1.55 V */
+ * light load: flat near 1.05 V, full above 1.55 V.  Two cells (the
+ * WikiReader takes two AAA: grifo's board file, full 3.0 V, empty 2.1) */
 int battery_percent(int mv)
 {
 	static const int16_t cell[][2] = {
 		{ 1550, 100 }, { 1450, 80 }, { 1350, 55 }, { 1270, 35 },
-		{ 1200, 20 }, { 1150, 10 }, { 1100, 5 }, { 1000, 0 } };
+		{ 1200, 20 }, { 1150, 10 }, { 1100, 5 }, { 1050, 0 } };
 	int c, i;
 	if (mv <= 0)
 		return -1;
-	c = mv / 3;
+	c = mv / 2;
 	if (c >= cell[0][0])
 		return 100;
 	for (i = 1; i < (int)(sizeof(cell) / sizeof(cell[0])); ++i)

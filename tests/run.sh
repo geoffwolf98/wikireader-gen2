@@ -304,7 +304,7 @@ EOF2
 	# a flat battery: the app runs but writes nothing to the card
 	printf 'button random\nexpect article\nrestart\n' > "$T/flat.txt"
 	rm -rf "$T/state" && mkdir -p "$T/state"
-	ZW_BATTERY_MV=3200 $B/zimwiki-headless "$T/card.img" "$T/flat.txt" "$T/state" > "$T/flatapp.txt" 2>&1 \
+	ZW_BATTERY_MV=2100 $B/zimwiki-headless "$T/card.img" "$T/flat.txt" "$T/state" > "$T/flatapp.txt" 2>&1 \
 		&& [ -z "$(ls "$T/state")" ] \
 		&& ok "flat battery: nothing written (PC build)" \
 		|| { bad "flat battery: nothing written (PC build)"; ls "$T/state"; cat "$T/flatapp.txt"; }

@@ -97,10 +97,26 @@ int plat_load_max(const char *name, uint32_t max, uint8_t **data, uint32_t *len)
 	return ZW_OK;
 }
 
+/* the PC has no batteries: ZW_BATTERY_MV sets one for tests (4350 mV
+ * by default, about 80%); memory: a fixed 24 MB */
+int plat_battery_mv(void)
+{
+	const char *e = getenv("ZW_BATTERY_MV");
+	return e ? atoi(e) : 4350;
+}
+
+uint32_t plat_mem_free(void)
+{
+	return 24u * 1024u * 1024u;
+}
+
 int plat_save(const char *name, const void *data, uint32_t len)
 {
 	char path[1200];
 	FILE *f;
+	int mv = plat_battery_mv();
+	if (mv > 0 && mv < BATTERY_NO_WRITE_MV)
+		return ZW_EIO;		/* as on the device */
 	snprintf(path, sizeof(path), "%s/%s", state_dir, name);
 	{
 		/* like the card: the wiki's folder exists, mirror it here */

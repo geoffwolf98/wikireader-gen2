@@ -301,6 +301,13 @@ EOF2
 	$B/zimwiki-headless "$T/card.img" "$T/sleep.txt" "$T/state" > "$T/sleepapp.txt" 2>&1 \
 		&& ok "buttons after sleep (PC build, timer stopped)" \
 		|| { bad "buttons after sleep (PC build, timer stopped)"; cat "$T/sleepapp.txt"; }
+	# a flat battery: the app runs but writes nothing to the card
+	printf 'button random\nexpect article\nrestart\n' > "$T/flat.txt"
+	rm -rf "$T/state" && mkdir -p "$T/state"
+	ZW_BATTERY_MV=3200 $B/zimwiki-headless "$T/card.img" "$T/flat.txt" "$T/state" > "$T/flatapp.txt" 2>&1 \
+		&& [ -z "$(ls "$T/state")" ] \
+		&& ok "flat battery: nothing written (PC build)" \
+		|| { bad "flat battery: nothing written (PC build)"; ls "$T/state"; cat "$T/flatapp.txt"; }
 	if [ -x build/c33emu ] && [ -f device/build/init.elf ]; then
 		rm -rf "$T/state"
 		build/c33emu device/build/init.elf "$T/card.img" "$T/calc1.txt" "$T/state" > "$T/calcemu.txt" 2>&1 &&
@@ -313,6 +320,8 @@ fi
 $B/calctest > "$T/calc.txt" 2>&1 && ok "calculator core" || { bad "calculator core"; cat "$T/calc.txt"; }
 $B/gamestest > "$T/games.txt" 2>&1 && ok "games: puzzles solvable" || { bad "games: puzzles solvable"; cat "$T/games.txt"; }
 $B/chesstest > "$T/chess.txt" 2>&1 && ok "chess: perft, rules, tactics" || { bad "chess: perft, rules, tactics"; cat "$T/chess.txt"; }
+$B/reversitest > "$T/reversi.txt" 2>&1 && ok "reversi: perft, rules, engine" || { bad "reversi: perft, rules, engine"; cat "$T/reversi.txt"; }
+$B/patiencetest > "$T/patience.txt" 2>&1 && ok "patience: rules, greedy games" || { bad "patience: rules, greedy games"; cat "$T/patience.txt"; }
 
 # a wiki on a badly fragmented card: its file map (here ~89 KB, more than
 # the 64 KB read first) is saved and read back in full at the next start

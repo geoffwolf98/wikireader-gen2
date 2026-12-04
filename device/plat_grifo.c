@@ -197,6 +197,29 @@ int plat_load_max(const char *name, uint32_t max, uint8_t **data, uint32_t *len)
  *     release has ZWSTATE.DAT, so on a prepared card this never happens. */
 #define SAVE_MIN (64u * 1024u)
 
+int plat_battery_mv(void)
+{
+	long v = analog_input(ANALOG_BATTERY_MILLIVOLTS);
+	return v > 0 ? (int)v : -1;
+}
+
+/* grifo has no call for free memory: find the largest block it will
+ * give, to 64 KB, by allocating and freeing (a few tries, fast) */
+uint32_t plat_mem_free(void)
+{
+	uint32_t lo = 0, hi = 64u * 1024u * 1024u / 65536u;	/* in 64 KB */
+	while (lo < hi) {
+		uint32_t mid = (lo + hi + 1) / 2;
+		void *p = memory_allocate(mid * 65536u, "probe");
+		if (p) {
+			memory_free(p, "probe");
+			lo = mid;
+		} else
+			hi = mid - 1;
+	}
+	return lo * 65536u;
+}
+
 int plat_save(const char *name, const void *data, uint32_t len)
 {
 	static uint8_t zeros[512];
@@ -204,6 +227,12 @@ int plat_save(const char *name, const void *data, uint32_t len)
 	uint32_t pad;
 	ssize_t n;
 	int h = -1;
+	int mv = plat_battery_mv();
+
+	if (mv > 0 && mv < BATTERY_NO_WRITE_MV) {
+		zw_log("not saving %s: battery %d mV", name, mv);
+		return ZW_EIO;
+	}
 
 	if (file_size(name, &old) == 0) {
 		if (old < len) {

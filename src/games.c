@@ -22,6 +22,8 @@
 #include "blockdev.h"
 #include "chess.h"
 #include "chess_pieces.h"
+#include "reversi.h"
+#include "patience.h"
 
 #define GBAR      18		/* top bar */
 #define HOLD_MS   500		/* Net: held this long locks a tile */
@@ -31,7 +33,7 @@
 #define UE_MAX    64		/* lines */
 #define NET_MAX   9		/* grid side */
 
-enum { GM_MENU, GM_UNTANGLE, GM_NET, GM_CHESS };
+enum { GM_MENU, GM_UNTANGLE, GM_NET, GM_CHESS, GM_REVERSI, GM_PATIENCE };
 
 static const int ut_sizes[3] = { 6, 10, 15 };
 static const int net_sizes[3] = { 5, 7, 9 };
@@ -44,7 +46,7 @@ static const int ndy[4] = { 0, -1, 0, 1 };
 static struct games {
 	int mode;		/* GM_ */
 	int game;		/* the game last played (GM_UNTANGLE / GM_NET) */
-	int level[4];		/* chosen size per game (by GM_), 0-2 */
+	int level[6];		/* chosen size per game (by GM_), 0-2 */
 	int playing;		/* a puzzle is set up and not yet left */
 	int won, moves;
 	uint32_t rng;
@@ -81,6 +83,20 @@ static struct games {
 	int ch_hinting;		/* the thinking under way is for a hint */
 	int ch_hints;		/* hints asked for this game */
 	int ch_list, ch_list_top, ch_list_top0;	/* the move list */
+	int ch_promo, ch_pf, ch_pt;	/* choosing a promotion: from, to */
+
+	/* Reversi (not kept over power off) */
+	int rv_ready;		/* a game is set up */
+	int rv_think;		/* 1 drawn "thinking" next, 2 think now */
+	int rv_note;		/* 1 "You pass", 2 "I pass" (until your next move) */
+	int rv_nleg;
+	uint8_t rv_leg[64];
+
+	/* Patience (not kept over power off) */
+	int pt_ready;
+	int pt_sel, pt_sel_i;	/* the selected pile and card, pt_sel -1 none */
+	int pt_armed;		/* RANDOM pressed once during a game */
+	uint32_t pt_t0, pt_tend;	/* when dealt, when won */
 	int ch_score, ch_depth;
 	uint32_t ch_nodes, ch_ms;
 	ch_move_t ch_moves[CH_MAX_MOVES];
@@ -756,21 +772,37 @@ static int net_touch(int phase, int x, int y)
 #define CH_SAVE_MAX 500		/* half moves kept in CHESS.DAT (always 1008
 				   bytes written; the blank file is 1024) */
 #define MV_Y      192		/* "Mv 12" at the panel's foot: the move list */
-#define ML_W      176		/* the move list, over the left of the board */
+#define ML_W      (8 * SQ)	/* the move list, over the board */
 #define ML_ROW    13
 #define ML_TOP    17		/* its title bar */
 #define ML_ROWS   ((SCREEN_H - ML_TOP) / ML_ROW)
 
-/* per level: depth, nodes, time, evaluation noise (so games differ) */
+/* per level: depth, nodes, time, evaluation noise (so games differ).
+ * The WikiReader searches about 5,000 positions a second at most (Hard
+ * took 15 s a move with an 80,000 budget in 1.0.65), so the budgets
+ * are sized to finish before the time limits: Easy about 1 s, Medium
+ * about 3 s, Hard about 10 s.  The move list shows the real times */
 static const struct { int depth; uint32_t nodes, ms; int noise; } ch_lv[3] = {
-	{ 2, 4000, 3000, 50 },
-	{ 64, 20000, 6000, 16 },
-	{ 64, 80000, 15000, 6 },
+	{ 2, 4000, 2000, 50 },
+	{ 64, 15000, 5000, 16 },
+	{ 64, 50000, 12000, 6 },
 };
 
 /* the move list in SAN, made when it opens */
 static char ch_san[CH_MAX_PLIES][8];
 static int ch_nsan;
+
+/* how long each of the WikiReader's moves took (by half move; not kept
+ * over power off): ms and positions searched */
+static uint32_t ch_mms[CH_MAX_PLIES], ch_mnodes[CH_MAX_PLIES];
+static uint8_t ch_mknown[CH_MAX_PLIES];
+
+/* the promotion choice, over the middle of the board */
+#define PR_W (4 * SQ + 4)
+#define PR_X ((8 * SQ - PR_W) / 2)
+#define PR_Y (3 * SQ + 6)
+#define PR_H (SQ + 20)
+static const int pr_types[4] = { CH_Q, CH_R, CH_B, CH_N };
 
 /* the board is turned round when you play Black */
 static int flip(void) { return G.ch_human == CH_BLACK; }
@@ -862,7 +894,9 @@ static void ch_start(void)
 	G.ch_think = 0;
 	G.ch_new_armed = 0;
 	G.ch_list = 0;
+	G.ch_promo = 0;
 	G.ch_score = G.ch_depth = 0;
+	memset(ch_mknown, 0, sizeof(ch_mknown));
 	ch_set_noise(rnd(), ch_lv[G.level[GM_CHESS]].noise);
 	ch_refresh();
 	ch_save();
@@ -904,6 +938,7 @@ static void ch_take_back(void)
 	}
 	G.ch_sel = -1;
 	G.ch_hint = 0;
+	G.ch_promo = 0;
 	ch_refresh();
 	ch_save();
 }
@@ -914,6 +949,7 @@ static void ch_ask_hint(void)
 		return;
 	G.ch_hint = 0;
 	G.ch_sel = -1;
+	G.ch_promo = 0;
 	G.ch_think = 1;
 	G.ch_hinting = 1;
 }
@@ -948,25 +984,67 @@ static void panel_button(int y, const char *label, int code)
 #define ST_Y (4 * PB_H + 20)
 #define ST_H 40
 
+/* "12.4s 4.8k" for half move i, if timed */
+static void ch_timing(int i, char *t)
+{
+	uint32_t ms = ch_mms[i], n = ch_mnodes[i], kps = ms ? n / ms : n;	/* k per s */
+	char *q = put_int(t, (int)(ms / 1000));
+	*q++ = '.';
+	q = put_int(q, (int)(ms / 100 % 10));
+	q = put_str(q, "s");
+	if (ms < 100)
+		return;		/* too quick to say how fast */
+	q = put_str(q, " ");
+	if (kps < 10) {
+		uint32_t h = n * 10 / ms;	/* tenths of k */
+		q = put_int(q, (int)(h / 10));
+		*q++ = '.';
+		q = put_int(q, (int)(h % 10));
+	} else
+		q = put_int(q, (int)kps);
+	put_str(q, "k/s");
+}
+
 static void ch_list_draw(void)
 {
-	int r, nrows = (ch_nsan + 1) / 2;
+	int r, i, nrows = (ch_nsan + 1) / 2, nt = 0;
+	uint32_t tms = 0;
+	char t[24];
 	fill(0, 0, ML_W, SCREEN_H, WHITE);
 	gfx_fill(F, SCREEN_STRIDE, SCREEN_H, ML_W, 0, 1, SCREEN_H, BLACK);
-	gfx_fill(F, SCREEN_STRIDE, SCREEN_H, ML_W + 1, 0, 1, SCREEN_H, BLACK);
 	fill(0, 0, ML_W, ML_TOP - 2, BLACK);
 	text(6, 12, FONT_BOLD, "Moves", WHITE);
-	text_right(ML_W - 6, 12, FONT_SMALL, "tap to close", WHITE);
+	/* the WikiReader's average time a move */
+	for (i = 0; i < ch_nsan; ++i)
+		if (ch_mknown[i]) {
+			tms += ch_mms[i];
+			nt++;
+		}
+	if (nt) {
+		uint32_t av = tms / (uint32_t)nt;
+		char *q = put_str(t, "mine ");
+		q = put_int(q, (int)(av / 1000));
+		*q++ = '.';
+		q = put_int(q, (int)(av / 100 % 10));
+		put_str(q, "s avg");
+		text_right(ML_W - 6, 12, FONT_SMALL, t, WHITE);
+	} else
+		text_right(ML_W - 6, 12, FONT_SMALL, "tap to close", WHITE);
 	if (!ch_nsan)
 		text_centre(ML_W / 2, ML_TOP + 30, FONT_SMALL, "No moves yet", BLACK);
 	for (r = 0; r < ML_ROWS && G.ch_list_top + r < nrows; ++r) {
 		int k = G.ch_list_top + r, base = ML_TOP + r * ML_ROW + 10;
-		char t[8];
 		put_str(put_int(t, k + 1), ".");
-		text_right(30, base, FONT_SMALL, t, BLACK);
-		text(36, base, FONT_SMALL, ch_san[2 * k], BLACK);
+		text_right(24, base, FONT_SMALL, t, BLACK);
+		text(28, base, FONT_SMALL, ch_san[2 * k], BLACK);
 		if (2 * k + 1 < ch_nsan)
-			text(106, base, FONT_SMALL, ch_san[2 * k + 1], BLACK);
+			text(76, base, FONT_SMALL, ch_san[2 * k + 1], BLACK);
+		/* the time of my move in this row */
+		for (i = 2 * k; i <= 2 * k + 1 && i < ch_nsan; ++i)
+			if (ch_mknown[i]) {
+				ch_timing(i, t);
+				text_right(ML_W - 8, base, FONT_SMALL, t, BLACK);
+			}
 	}
 	/* a scroll bar when it does not all fit */
 	if (nrows > ML_ROWS) {
@@ -974,6 +1052,17 @@ static void ch_list_draw(void)
 		int by = ML_TOP + (h - bh) * G.ch_list_top / (nrows - ML_ROWS);
 		fill(ML_W - 4, by, 3, bh, BLACK);
 	}
+}
+
+static void ch_promo_draw(void)
+{
+	int i, c = G.ch_human;
+	fill(PR_X - 2, PR_Y - 2, PR_W + 4, PR_H + 4, WHITE);
+	rect(PR_X, PR_Y, PR_W, PR_H);
+	rect(PR_X + 1, PR_Y + 1, PR_W - 2, PR_H - 2);
+	text_centre(PR_X + PR_W / 2, PR_Y + 13, FONT_SMALL, "Promote to", BLACK);
+	for (i = 0; i < 4; ++i)
+		ch_piece_draw(PR_X + 2 + i * SQ + 1, PR_Y + 17, c | pr_types[i]);
 }
 
 static void ch_draw(void)
@@ -1123,9 +1212,30 @@ static void ch_draw(void)
 	}
 	if (G.ch_list)
 		ch_list_draw();
+	if (G.ch_promo)
+		ch_promo_draw();
 	/* the next tick thinks, now "Thinking" is on the screen */
 	if (G.ch_think == 1)
 		G.ch_think = 2;
+}
+
+/* play your move, then the WikiReader's turn */
+static int ch_human_move(ch_move_t m)
+{
+	if (ch_play(m) != 0) {
+		G.ch_sel = -1;
+		G.ch_hint = 0;
+		ch_refresh();
+		return GAMES_REDRAW;
+	}
+	G.ch_sel = -1;
+	G.ch_hint = 0;
+	ch_refresh();
+	if (G.ch_status == CH_PLAYING)
+		G.ch_think = 1;		/* drawn first, then the reply */
+	else
+		ch_save();
+	return GAMES_REDRAW;
 }
 
 static int ch_touch(int phase, int x, int y)
@@ -1155,6 +1265,18 @@ static int ch_touch(int phase, int x, int y)
 	}
 	if (G.ch_think || G.ch_status != CH_PLAYING)
 		return 0;
+	if (G.ch_promo) {
+		/* the choice: a piece, or anywhere else to think again */
+		if (phase != GT_UP)
+			return 0;
+		G.ch_promo = 0;
+		if (y >= PR_Y + 16 && y < PR_Y + PR_H && x >= PR_X + 2 && x < PR_X + 2 + 4 * SQ) {
+			m = CH_MOVE(G.ch_pf, G.ch_pt, pr_types[(x - PR_X - 2) / SQ]);
+			return ch_human_move(m);
+		}
+		G.ch_sel = -1;
+		return GAMES_REDRAW;
+	}
 	if (phase == GT_DOWN) {
 		G.ch_down_sq = sq;
 		if (own(sq)) {
@@ -1174,25 +1296,24 @@ static int ch_touch(int phase, int x, int y)
 		}
 		return GAMES_REDRAW;
 	}
-	/* a move (a pawn reaching the end becomes a queen) */
+	/* a move; a pawn reaching the end asks what it becomes */
 	for (i = 0; i < G.ch_nmoves; ++i)
 		if (CH_FROM(G.ch_moves[i]) == G.ch_sel && CH_TO(G.ch_moves[i]) == sq &&
 		    (!CH_PROMO(G.ch_moves[i]) || CH_PROMO(G.ch_moves[i]) == CH_Q))
 			m = G.ch_moves[i];
-	if (!m || ch_play(m) != 0) {
+	if (m && CH_PROMO(m)) {
+		G.ch_promo = 1;
+		G.ch_pf = CH_FROM(m);
+		G.ch_pt = CH_TO(m);
+		return GAMES_REDRAW;
+	}
+	if (!m) {
 		G.ch_sel = own(sq) ? sq : -1;
 		if (G.ch_sel < 0)
 			G.ch_hint = 0;
 		return GAMES_REDRAW;
 	}
-	G.ch_sel = -1;
-	G.ch_hint = 0;
-	ch_refresh();
-	if (G.ch_status == CH_PLAYING)
-		G.ch_think = 1;		/* drawn first, then the reply */
-	else
-		ch_save();
-	return GAMES_REDRAW;
+	return ch_human_move(m);
 }
 
 /* while thinking: the status lines flash (inverted twice a second),
@@ -1213,9 +1334,10 @@ static int ch_tick(void)
 {
 	int lv = G.level[GM_CHESS];
 	ch_move_t m;
+	uint32_t t0;
 	if (G.ch_think != 2)
 		return 0;
-	flash_ms = plat_ms();
+	flash_ms = t0 = plat_ms();
 	if (G.ch_hinting && lv < 1)
 		lv = 1;		/* hints at least as good as Medium */
 	ch_set_noise(rnd(), G.ch_hinting ? 0 : ch_lv[lv].noise);
@@ -1231,47 +1353,554 @@ static int ch_tick(void)
 		ch_set_noise(rnd(), ch_lv[G.level[GM_CHESS]].noise);
 		return GAMES_REDRAW;
 	}
-	if (m)
+	if (m) {
+		int i = ch_plies();
+		if (i < CH_MAX_PLIES) {
+			ch_mms[i] = plat_ms() - t0;
+			ch_mnodes[i] = G.ch_nodes;
+			ch_mknown[i] = 1;
+		}
 		ch_play(m);
+	}
 	ch_refresh();
 	ch_save();
 	return GAMES_REDRAW;
 }
 
 /* ------------------------------------------------------------------ */
+/* Reversi: you play Black (first), the WikiReader White.  The board and
+ * panel are laid out as for chess */
+
+#define RV_HUMAN RV_BLACK
+
+/* per level: depth, nodes, time, play to the end with this many empty
+ * squares, evaluation noise.  About 2,000 positions a second on the
+ * WikiReader (each counts both sides' moves) */
+static const struct { int depth; uint32_t nodes, ms; int exact, noise; } rv_lv[3] = {
+	{ 2, 2000, 1500, 0, 30 },
+	{ 64, 6000, 4000, 6, 8 },
+	{ 64, 20000, 10000, 8, 2 },
+};
+
+static void rv_refresh(void)
+{
+	G.rv_nleg = rv_side() == RV_HUMAN ? rv_legal(G.rv_leg) : 0;
+}
+
+static void rv_start(void)
+{
+	rv_new();
+	G.rv_ready = 1;
+	G.rv_think = 0;
+	G.rv_note = 0;
+	G.ch_new_armed = 0;
+	rv_set_noise(rnd(), rv_lv[G.level[GM_REVERSI]].noise);
+	rv_refresh();
+}
+
+static int rv_in_game(void)
+{
+	return G.rv_ready && !rv_over() && rv_moves() > 0;
+}
+
+/* after a move: whose turn, passing for whoever cannot move */
+static void rv_next(void)
+{
+	uint8_t m[64];
+	G.rv_think = 0;
+	while (!rv_over() && !rv_legal(m)) {
+		G.rv_note = rv_side() == RV_HUMAN ? 1 : 2;
+		rv_play(RV_PASS);
+	}
+	if (!rv_over() && rv_side() != RV_HUMAN)
+		G.rv_think = 1;		/* drawn first, then the reply */
+	rv_refresh();
+}
+
+/* back to your turn before your last move (the WikiReader's replies and
+ * any passes go too) */
+static void rv_take_back(void)
+{
+	int undone = 0;
+	if (G.rv_think)
+		return;
+	while (rv_moves() > 0) {
+		int mover = 3 - rv_side(), last = rv_last();
+		rv_undo();
+		if (mover == RV_HUMAN && last != RV_PASS)
+			undone = 1;
+		if (undone && rv_side() == RV_HUMAN)
+			break;
+	}
+	G.rv_note = 0;
+	rv_refresh();
+}
+
+static void rv_disc(int cx, int cy, int c, int r)
+{
+	disc(cx, cy, r + 1, WHITE);
+	disc(cx, cy, r, BLACK);
+	if (c == RV_WHITE)
+		disc(cx, cy, r - 2, WHITE);
+}
+
+static void rv_draw(void)
+{
+	int sq, i, y, nb = rv_count(RV_BLACK), nw = rv_count(RV_WHITE), last = rv_last();
+	const char *l1 = "", *l2 = "", *l3 = "";
+	char t[16];
+	/* the grid */
+	for (i = 0; i <= 8; ++i) {
+		gfx_fill(F, SCREEN_STRIDE, SCREEN_H, i * SQ - (i == 8), 0, 1, 8 * SQ, BLACK);
+		gfx_fill(F, SCREEN_STRIDE, SCREEN_H, 0, i * SQ - (i == 8), 8 * SQ, 1, BLACK);
+	}
+	/* the four marks of a real board */
+	disc(2 * SQ, 2 * SQ, 2, BLACK);
+	disc(6 * SQ, 2 * SQ, 2, BLACK);
+	disc(2 * SQ, 6 * SQ, 2, BLACK);
+	disc(6 * SQ, 6 * SQ, 2, BLACK);
+	for (sq = 0; sq < 64; ++sq) {
+		int x = (sq & 7) * SQ, yy = (sq >> 3) * SQ, c = rv_at(sq);
+		if (c)
+			rv_disc(x + SQ / 2, yy + SQ / 2, c, 10);
+		if (sq == last) {
+			/* the last move: a small mark in its disc */
+			fill(x + SQ / 2 - 2, yy + SQ / 2 - 2, 5, 5, c == RV_WHITE ? BLACK : WHITE);
+		}
+	}
+	/* where you can play */
+	if (!G.rv_think)
+		for (i = 0; i < G.rv_nleg; ++i) {
+			int q = G.rv_leg[i];
+			disc((q & 7) * SQ + SQ / 2, (q >> 3) * SQ + SQ / 2, 3, BLACK);
+		}
+	/* the panel */
+	gfx_fill(F, SCREEN_STRIDE, SCREEN_H, PANEL_X, 0, 1, SCREEN_H, BLACK);
+	panel_button(0, "Menu", 100);
+	panel_button(PB_H, "Undo", 102);
+	panel_button(2 * PB_H, G.ch_new_armed ? "Sure?" : "New", 101);
+	y = 3 * PB_H + 12;
+	text_centre(PANEL_X + 16, y, FONT_SMALL, G.level[GM_REVERSI] == 1 ? "Med" :
+		    chess_levels[G.level[GM_REVERSI]], BLACK);
+	if (rv_over()) {
+		l1 = nb > nw ? "You" : nb < nw ? "I" : "Draw";
+		l2 = nb != nw ? "win!" : "";
+	} else if (G.rv_think) {
+		l1 = "Think";
+		l2 = "ing...";
+		if (G.rv_note == 1)
+			l3 = "U pass";
+	} else {
+		l1 = "Your";
+		l2 = "move";
+		if (G.rv_note == 2)
+			l3 = "I pass";
+	}
+	text_centre(PANEL_X + 16, ST_Y + 10, FONT_SMALL, l1, BLACK);
+	text_centre(PANEL_X + 16, ST_Y + 22, FONT_SMALL, l2, BLACK);
+	text_centre(PANEL_X + 16, ST_Y + 34, FONT_SMALL, l3, BLACK);
+	/* the counts: black (you) and white */
+	rv_disc(PANEL_X + 8, ST_Y + ST_H + 12, RV_BLACK, 5);
+	put_int(t, nb);
+	text(PANEL_X + 16, ST_Y + ST_H + 16, FONT_SMALL, t, BLACK);
+	rv_disc(PANEL_X + 8, ST_Y + ST_H + 28, RV_WHITE, 5);
+	put_int(t, nw);
+	text(PANEL_X + 16, ST_Y + ST_H + 32, FONT_SMALL, t, BLACK);
+	if (G.rv_think == 1)
+		G.rv_think = 2;
+}
+
+static int rv_touch(int phase, int x, int y)
+{
+	int sq, i;
+	if (phase != GT_UP || G.rv_think || rv_over() || rv_side() != RV_HUMAN)
+		return 0;
+	if (x >= 8 * SQ || y >= 8 * SQ || G.moved)
+		return 0;
+	sq = (y / SQ) * 8 + x / SQ;
+	for (i = 0; i < G.rv_nleg; ++i)
+		if (G.rv_leg[i] == sq) {
+			G.rv_note = 0;
+			rv_play(sq);
+			rv_next();
+			return GAMES_REDRAW;
+		}
+	return 0;
+}
+
+static int rv_tick(void)
+{
+	int lv = G.level[GM_REVERSI], sq;
+	if (G.rv_think != 2)
+		return 0;
+	flash_ms = plat_ms();
+	rv_set_noise(rnd(), rv_lv[lv].noise);
+	sq = rv_think(rv_lv[lv].depth, rv_lv[lv].nodes, rv_lv[lv].ms, rv_lv[lv].exact,
+		      plat_ms, ch_poll, NULL, NULL, NULL);
+	if (G.rv_note == 1)
+		G.rv_note = 0;
+	rv_play(sq);
+	rv_next();
+	return GAMES_REDRAW;
+}
+
+/* ------------------------------------------------------------------ */
+/* Patience (Klondike).  Cards 32 x 42: seven columns on a 34 px pitch
+ * fill the width.  Tap a card to pick it up (with the cards on it), tap
+ * where it goes; tap it again to send it to its best place */
+
+#define PC_W   32
+#define PC_H   42
+#define PC_TOP 2
+#define PC_TAB 48		/* the columns start */
+#define PC_BAR 193		/* the bar: Undo, moves and time, Draw 1/3 */
+#define PC_X(i) (2 + (i) * 34)
+#define PF_X(i) (104 + (i) * 34)	/* foundations */
+#define PW_X   36		/* the waste */
+#define PW_FAN 12
+
+/* suits, 9 x 9: spade and club solid, heart and diamond outlined (the
+ * red suits, on a screen without red) */
+static const char *const suit_art[4][9] = {
+	{ "....#....", "...###...", "..#####..", ".#######.", "#########", "#########", ".##.#.##.", "....#....", "...###..." },
+	{ ".##...##.", "#..#.#..#", "#...#...#", "#.......#", "#.......#", ".#.....#.", "..#...#..", "...#.#...", "....#...." },
+	{ "...###...", "..#####..", "..#####..", "...###...", ".##.#.##.", "#########", ".##.#.##.", "....#....", "...###..." },
+	{ "....#....", "...#.#...", "..#...#..", ".#.....#.", "#.......#", ".#.....#.", "..#...#..", "...#.#...", "....#...." },
+};
+static const char *const rank_name[14] = { "", "A", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K" };
+
+static void pc_suit(int x, int y, int s, int scale)
+{
+	int r, k;
+	for (r = 0; r < 9; ++r)
+		for (k = 0; k < 9; ++k)
+			if (suit_art[s][r][k] == '#')
+				fill(x + k * scale, y + r * scale, scale, scale, BLACK);
+}
+
+static void pc_outline(int x, int y)
+{
+	fill(x + 2, y, PC_W - 4, 1, BLACK);
+	fill(x + 2, y + PC_H - 1, PC_W - 4, 1, BLACK);
+	fill(x, y + 2, 1, PC_H - 4, BLACK);
+	fill(x + PC_W - 1, y + 2, 1, PC_H - 4, BLACK);
+	px(x + 1, y + 1, BLACK);
+	px(x + PC_W - 2, y + 1, BLACK);
+	px(x + 1, y + PC_H - 2, BLACK);
+	px(x + PC_W - 2, y + PC_H - 2, BLACK);
+}
+
+static void pc_back(int x, int y)
+{
+	int i, j;
+	fill(x + 1, y + 1, PC_W - 2, PC_H - 2, WHITE);
+	for (j = 2; j < PC_H - 2; ++j)
+		for (i = 2; i < PC_W - 2; ++i)
+			if (((i + j) & 3) == 0)
+				px(x + i, y + j, BLACK);	/* diagonal hatching */
+	pc_outline(x, y);
+}
+
+/* a card: full shows the big suit; stacked puts the suit under the rank
+ * (for the waste's sideways fan) */
+static void pc_face(int x, int y, int c, int full, int stacked)
+{
+	int s = PT_SUIT(c);
+	fill(x + 1, y + 1, PC_W - 2, PC_H - 2, WHITE);
+	pc_outline(x, y);
+	text(x + 3, y + 11, FONT_BOLD, rank_name[PT_RANK(c)], BLACK);
+	if (stacked)
+		pc_suit(x + 3, y + 14, s, 1);
+	else
+		pc_suit(x + PC_W - 12, y + 3, s, 1);
+	if (full)
+		pc_suit(x + (PC_W - 18) / 2, y + 18, s, 2);
+}
+
+static void pc_space(int x, int y)
+{
+	int i;
+	for (i = 2; i < PC_W - 2; i += 2) {
+		px(x + i, y, BLACK);
+		px(x + i, y + PC_H - 1, BLACK);
+	}
+	for (i = 2; i < PC_H - 2; i += 2) {
+		px(x, y + i, BLACK);
+		px(x + PC_W - 1, y + i, BLACK);
+	}
+}
+
+/* where each card of column col sits: face down cards 5 px apart, face
+ * up 13, closer when the column would run into the bar */
+static int pc_layout(int col, int *ys)
+{
+	int p = PT_TAB + col, n = pt_count(p), d = pt_down(p), up = n - d, i, y = PC_TAB;
+	int avail = PC_BAR - 2 - PC_TAB, ds = 5, us = 13;
+	if (up > 1) {
+		us = (avail - PC_H - d * ds) / (up - 1);
+		if (us < 8) {
+			ds = 2;
+			us = (avail - PC_H - d * ds) / (up - 1);
+		}
+		if (us > 13)
+			us = 13;
+		if (us < 6)
+			us = 6;
+	}
+	for (i = 0; i < n; ++i) {
+		ys[i] = y;
+		y += i < d ? ds : us;
+	}
+	return n;
+}
+
+static void pt_start(void)
+{
+	pt_deal(rnd() | 1, G.level[GM_PATIENCE]);
+	G.pt_ready = 1;
+	G.pt_sel = -1;
+	G.pt_armed = 0;
+	G.pt_t0 = plat_ms();
+	G.pt_tend = 0;
+}
+
+static int pt_in_game(void)
+{
+	return G.pt_ready && !pt_won() && pt_moves() > 0;
+}
+
+static char *pt_time(char *t, uint32_t ms)
+{
+	uint32_t sec = ms / 1000;
+	char *q = put_int(t, (int)(sec / 60));
+	*q++ = ':';
+	*q++ = (char)('0' + sec % 60 / 10);
+	*q++ = (char)('0' + sec % 10);
+	*q = 0;
+	return q;
+}
+
+static void pt_draw(void)
+{
+	int i, k, ys[52], n;
+	char t[48], *q;
+	uint32_t now = G.pt_tend ? G.pt_tend : plat_ms();
+	/* the stock, with how many are left */
+	n = pt_count(PT_STOCK);
+	if (n) {
+		pc_back(2, PC_TOP);
+		put_int(t, n);
+		fill(8, PC_TOP + 25, 20, 12, WHITE);
+		gfx_rect(F, SCREEN_STRIDE, SCREEN_H, 8, PC_TOP + 25, 20, 12, BLACK);
+		text_centre(18, PC_TOP + 35, FONT_SMALL, t, BLACK);
+	} else {
+		pc_space(2, PC_TOP);
+		if (pt_count(PT_WASTE)) {
+			/* tap to turn the waste back over: a ring */
+			disc(18, PC_TOP + PC_H / 2, 8, BLACK);
+			disc(18, PC_TOP + PC_H / 2, 6, WHITE);
+		}
+	}
+	/* the waste: the top three (or one) fanned */
+	n = pt_count(PT_WASTE);
+	{
+		int show = n < (pt_draw3() ? 3 : 1) ? n : (pt_draw3() ? 3 : 1);
+		for (k = 0; k < show; ++k) {
+			int c = pt_card(PT_WASTE, n - show + k), last = k == show - 1;
+			pc_face(PW_X + k * PW_FAN, PC_TOP, c, last, !last);
+		}
+		if (G.pt_sel == PT_WASTE && n)
+			fill(PW_X + (show - 1) * PW_FAN + 1, PC_TOP + 1, PC_W - 2, PC_H - 2, INVERT);
+	}
+	/* the foundations */
+	for (i = 0; i < 4; ++i) {
+		int p = PT_FOUND + i;
+		n = pt_count(p);
+		if (n) {
+			pc_face(PF_X(i), PC_TOP, pt_card(p, n - 1), 1, 0);
+			if (G.pt_sel == p)
+				fill(PF_X(i) + 1, PC_TOP + 1, PC_W - 2, PC_H - 2, INVERT);
+		} else
+			pc_space(PF_X(i), PC_TOP);
+	}
+	/* the columns */
+	for (i = 0; i < 7; ++i) {
+		int p = PT_TAB + i, d = pt_down(p);
+		n = pc_layout(i, ys);
+		if (!n)
+			pc_space(PC_X(i), PC_TAB);
+		for (k = 0; k < n; ++k) {
+			if (k < d)
+				pc_back(PC_X(i), ys[k]);
+			else
+				pc_face(PC_X(i), ys[k], pt_card(p, k), k == n - 1, 0);
+		}
+		if (G.pt_sel == p && G.pt_sel_i < n)
+			fill(PC_X(i) + 1, ys[G.pt_sel_i] + 1, PC_W - 2, ys[n - 1] + PC_H - 2 - ys[G.pt_sel_i], INVERT);
+	}
+	/* the bar */
+	gfx_fill(F, SCREEN_STRIDE, SCREEN_H, 0, PC_BAR, SCREEN_W, 1, BLACK);
+	if (G.pressed == 106)
+		fill(2, PC_BAR + 2, 38, 13, BLACK);
+	rect(2, PC_BAR + 2, 38, 13);
+	text_centre(21, SCREEN_H - 3, FONT_SMALL, "Undo", G.pressed == 106 ? WHITE : BLACK);
+	if (G.pressed == 107)
+		fill(196, PC_BAR + 2, 42, 13, BLACK);
+	rect(196, PC_BAR + 2, 42, 13);
+	text_centre(217, SCREEN_H - 3, FONT_SMALL, pt_draw3() ? "Draw 3" : "Draw 1",
+		    G.pressed == 107 ? WHITE : BLACK);
+	if (G.pt_armed)
+		put_str(t, "RANDOM again: new deal");
+	else {
+		q = put_str(t, "Moves ");
+		q = put_int(q, pt_moves());
+		q = put_str(q, "   ");
+		pt_time(q, now - G.pt_t0);
+	}
+	text_centre(118, SCREEN_H - 3, FONT_SMALL, t, BLACK);
+	if (pt_won()) {
+		fill(36, 70, 168, 52, WHITE);
+		rect(36, 70, 168, 52);
+		rect(37, 71, 166, 50);
+		text_centre(120, 90, FONT_TITLE, "You won!", BLACK);
+		q = put_int(t, pt_moves());
+		q = put_str(q, " moves, ");
+		pt_time(q, now - G.pt_t0);
+		text_centre(120, 104, FONT_SMALL, t, BLACK);
+		text_centre(120, 116, FONT_SMALL, "RANDOM for a new deal", BLACK);
+	}
+}
+
+/* the pile and card under (x, y): returns the pile or -1; *ci the card
+ * (-1 for an empty column) */
+static int pt_at(int x, int y, int *ci)
+{
+	int i, ys[52], n;
+	*ci = -1;
+	if (y >= PC_TOP && y < PC_TOP + PC_H) {
+		if (x >= 2 && x < 2 + PC_W)
+			return PT_STOCK;
+		n = pt_count(PT_WASTE);
+		if (n) {
+			int show = n < (pt_draw3() ? 3 : 1) ? n : (pt_draw3() ? 3 : 1);
+			int wx = PW_X + (show - 1) * PW_FAN;
+			if (x >= PW_X && x < wx + PC_W) {
+				*ci = n - 1;
+				return PT_WASTE;
+			}
+		}
+		for (i = 0; i < 4; ++i)
+			if (x >= PF_X(i) && x < PF_X(i) + PC_W) {
+				*ci = pt_count(PT_FOUND + i) - 1;
+				return PT_FOUND + i;
+			}
+		return -1;
+	}
+	if (y < PC_TAB - 3 || y >= PC_BAR)
+		return -1;
+	i = (x - 2) / 34;
+	if (i < 0 || i > 6)
+		return -1;
+	n = pc_layout(i, ys);
+	while (n > 0 && ys[n - 1] > y)
+		n--;
+	*ci = n ? n - 1 : -1;
+	return PT_TAB + i;
+}
+
+static void pt_after(void)
+{
+	G.pt_sel = -1;
+	pt_finish();
+	if (pt_won() && !G.pt_tend)
+		G.pt_tend = plat_ms();
+}
+
+static int pt_touch(int phase, int x, int y)
+{
+	int pile, ci;
+	if (phase != GT_UP || G.moved || pt_won())
+		return 0;
+	G.pt_armed = 0;
+	pile = pt_at(x, y, &ci);
+	if (pile < 0) {
+		G.pt_sel = -1;
+		return GAMES_REDRAW;
+	}
+	if (pile == PT_STOCK) {
+		G.pt_sel = -1;
+		pt_turn();
+		pt_after();
+		return GAMES_REDRAW;
+	}
+	if (G.pt_sel >= 0) {
+		/* the same card again: its best place */
+		if (pile == G.pt_sel && (ci == G.pt_sel_i || pile < PT_TAB)) {
+			int to = pt_best(G.pt_sel, G.pt_sel_i);
+			if (to >= 0)
+				pt_move(G.pt_sel, G.pt_sel_i, to);
+			pt_after();
+			return GAMES_REDRAW;
+		}
+		if (pt_move(G.pt_sel, G.pt_sel_i, pile) == 0) {
+			pt_after();
+			return GAMES_REDRAW;
+		}
+	}
+	/* pick up a face up card (and those on it) */
+	if (ci >= 0 && ci >= pt_down(pile)) {
+		G.pt_sel = pile;
+		G.pt_sel_i = ci;
+	} else
+		G.pt_sel = -1;
+	return GAMES_REDRAW;
+}
+
+/* ------------------------------------------------------------------ */
 /* the picker */
 
-#define MB_W   72
-#define MB_H   24
-#define MB_X(i) (8 + (i) * (MB_W + 4))
-static const int mb_y[3] = { 50, 108, 166 };
+#define MB_W   45
+#define MB_H   21
+#define MB_X(i) (99 + (i) * (MB_W + 2))
+#define MB_ROW 37
+#define MB_Y(g) (20 + (g) * MB_ROW)
+#define NGAMES 5
+
+/* buttons in game g's row (Patience has two: draw 1, draw 3) */
+static int menu_nb(int g)
+{
+	return g == 4 ? 2 : 3;
+}
 
 static int menu_button(int x, int y)
 {
 	int g, i;
-	for (g = 0; g < 3; ++g)
-		for (i = 0; i < 3; ++i)
-			if (x >= MB_X(i) && x < MB_X(i) + MB_W && y >= mb_y[g] && y < mb_y[g] + MB_H)
+	for (g = 0; g < NGAMES; ++g)
+		for (i = 0; i < menu_nb(g); ++i)
+			if (x >= MB_X(i) && x < MB_X(i) + MB_W && y >= MB_Y(g) && y < MB_Y(g) + MB_H)
 				return g * 3 + i;
 	return -1;
 }
 
 static void menu_draw(void)
 {
-	static const char *const names[3] = { "Untangle", "Net", "Chess" };
-	static const char *const help[3] = {
+	static const char *const names[NGAMES] = { "Untangle", "Net", "Chess", "Reversi", "Patience" };
+	static const char *const help[NGAMES] = {
 		"Drag the dots until no lines cross",
 		"Turn tiles to join them all to the middle",
-		"You play White against the WikiReader" };
+		"You play White against the WikiReader",
+		"You play Black (first) against the WikiReader",
+		"Klondike: turn one or three from the stock" };
 	int g, i;
 	bar("Back", "Games", NULL);
-	for (g = 0; g < 3; ++g) {
+	for (g = 0; g < NGAMES; ++g) {
 		const char *h = help[g];
-		if (g == 2 && ch_in_game())
-			h = "A game is on: tap a level to carry on";
-		text(8, mb_y[g] - 16, FONT_TITLE, names[g], BLACK);
-		text(8, mb_y[g] - 3, FONT_SMALL, h, BLACK);
-		for (i = 0; i < 3; ++i) {
+		int y0 = MB_Y(g);
+		if ((g == 2 && ch_in_game()) || (g == 3 && rv_in_game()) || (g == 4 && pt_in_game()))
+			h = "A game is on: tap a button to carry on";
+		text(6, y0 + 17, FONT_TITLE, names[g], BLACK);
+		text(6, y0 + 32, FONT_SMALL, h, BLACK);
+		for (i = 0; i < menu_nb(g); ++i) {
 			char t[16], *p;
 			int on = G.pressed == g * 3 + i;
 			if (g == 0) {
@@ -1279,20 +1908,22 @@ static void menu_draw(void)
 				put_str(p, " dots");
 			} else if (g == 1) {
 				p = put_int(t, net_sizes[i]);
-				p = put_str(p, " \xc3\x97 ");
+				p = put_str(p, "\xc3\x97");
 				put_int(p, net_sizes[i]);
-			} else
+			} else if (g == 4)
+				put_str(t, i ? "Draw 3" : "Draw 1");
+			else
 				put_str(t, chess_levels[i]);
 			if (on)
-				fill(MB_X(i), mb_y[g], MB_W, MB_H, BLACK);
-			rect(MB_X(i), mb_y[g], MB_W, MB_H);
+				fill(MB_X(i), y0, MB_W, MB_H, BLACK);
+			rect(MB_X(i), y0, MB_W, MB_H);
 			if (G.level[g + 1] == i && !on)
-				rect(MB_X(i) + 1, mb_y[g] + 1, MB_W - 2, MB_H - 2);
-			text_centre(MB_X(i) + MB_W / 2, mb_y[g] + 17, FONT_TEXT, t, on ? WHITE : BLACK);
+				rect(MB_X(i) + 1, y0 + 1, MB_W - 2, MB_H - 2);
+			text_centre(MB_X(i) + MB_W / 2, y0 + 15, FONT_SMALL, t, on ? WHITE : BLACK);
 		}
+		if (g)
+			gfx_dotted(F, SCREEN_STRIDE, SCREEN_H, 0, y0 - 2, SCREEN_W);
 	}
-	text_centre(SCREEN_W / 2, SCREEN_H - 4, FONT_SMALL,
-		    "RANDOM new   HISTORY this list   SEARCH leave", BLACK);
 }
 
 static void start(int game, int level)
@@ -1310,7 +1941,18 @@ static void start(int game, int level)
 		net_new();
 	else if (game == GM_UNTANGLE)
 		ut_new();
-	else if (!ch_in_game())
+	else if (game == GM_PATIENCE) {
+		if (!pt_in_game())
+			pt_start();
+		else
+			pt_set_draw3(G.level[GM_PATIENCE]);
+		G.pt_sel = -1;
+	} else if (game == GM_REVERSI) {
+		if (!rv_in_game())
+			rv_start();
+		else
+			rv_set_noise(rnd(), rv_lv[G.level[GM_REVERSI]].noise);
+	} else if (!ch_in_game())
 		ch_start();
 	else {
 		ch_set_noise(rnd(), ch_lv[G.level[GM_CHESS]].noise);	/* level changed */
@@ -1332,6 +1974,7 @@ void games_open(uint32_t seed)
 		G.game = GM_UNTANGLE;
 		G.level[GM_UNTANGLE] = 1;
 		G.level[GM_CHESS] = 1;
+		G.level[GM_REVERSI] = 1;
 		G.ch_sel = -1;
 		G.ch_human = CH_WHITE;
 	}
@@ -1344,8 +1987,14 @@ void games_open(uint32_t seed)
 		G.ch_think = 1;		/* show the board before thinking */
 	/* back into an unfinished puzzle or a game of chess; otherwise
 	 * the list */
+	if (G.rv_think == 2)
+		G.rv_think = 1;
 	if (G.game == GM_CHESS)
 		G.mode = G.ch_ready ? GM_CHESS : GM_MENU;
+	else if (G.game == GM_REVERSI)
+		G.mode = G.rv_ready ? GM_REVERSI : GM_MENU;
+	else if (G.game == GM_PATIENCE)
+		G.mode = G.pt_ready ? GM_PATIENCE : GM_MENU;
 	else
 		G.mode = G.playing && !G.won ? G.game : GM_MENU;
 }
@@ -1360,6 +2009,10 @@ void games_draw(uint8_t *fb)
 		net_draw();
 	else if (G.mode == GM_CHESS)
 		ch_draw();
+	else if (G.mode == GM_REVERSI)
+		rv_draw();
+	else if (G.mode == GM_PATIENCE)
+		pt_draw();
 	else
 		menu_draw();
 }
@@ -1375,6 +2028,16 @@ static int hit(int x, int y)
 			return -1;	/* the board, or the move list (its own taps) */
 		return y < PB_H ? 100 : y < 2 * PB_H ? 102 : y < 3 * PB_H ? 101 :
 		       y < 4 * PB_H ? (ch_can_swap() ? 104 : 103) : y >= MV_Y ? 105 : -1;
+	}
+	if (G.mode == GM_PATIENCE) {
+		if (y < PC_BAR)
+			return -1;
+		return x < 42 ? 106 : x >= 194 ? 107 : -1;
+	}
+	if (G.mode == GM_REVERSI) {
+		if (x < PANEL_X)
+			return -1;
+		return y < PB_H ? 100 : y < 2 * PB_H ? 102 : y < 3 * PB_H ? 101 : -1;
 	}
 	if (y < GBAR && x < BAR_LEFT_W)
 		return 100;
@@ -1420,6 +2083,21 @@ int games_touch(int phase, int x, int y, uint32_t ms)
 					if (G.mode == GM_MENU)
 						return GAMES_LEAVE;
 					G.mode = GM_MENU;
+				} else if (p == 106) {
+					pt_undo();
+					G.pt_sel = -1;
+					G.pt_armed = 0;
+				} else if (p == 107) {
+					pt_set_draw3(!pt_draw3());
+					G.level[GM_PATIENCE] = pt_draw3();
+					G.pt_armed = 0;
+				} else if (p == 101 && G.mode == GM_REVERSI) {
+					if (rv_in_game() && !G.ch_new_armed)
+						G.ch_new_armed = 1;	/* tap again to be sure */
+					else if (!G.rv_think)
+						rv_start();
+				} else if (p == 102 && G.mode == GM_REVERSI) {
+					rv_take_back();
 				} else if (p == 101) {
 					if (G.mode != GM_CHESS)
 						start(G.game, -1);
@@ -1457,6 +2135,10 @@ int games_touch(int phase, int x, int y, uint32_t ms)
 		return net_touch(phase, x, y);
 	if (G.mode == GM_CHESS)
 		return ch_touch(phase, x, y);
+	if (G.mode == GM_REVERSI)
+		return rv_touch(phase, x, y);
+	if (G.mode == GM_PATIENCE)
+		return pt_touch(phase, x, y);
 	return 0;
 }
 
@@ -1467,6 +2149,8 @@ int games_button(int code)
 	G.drag = -1;
 	G.cell = -1;
 	G.ch_new_armed = 0;
+	if (code != BTN_RANDOM)
+		G.pt_armed = 0;
 	switch (code) {
 	case BTN_SEARCH:
 		return GAMES_LEAVE;
@@ -1489,6 +2173,27 @@ int games_button(int code)
 			ch_start();
 			return GAMES_REDRAW;
 		}
+		if (G.game == GM_PATIENCE) {
+			/* a new deal: at once if nothing is lost, else press twice */
+			if (G.mode == GM_MENU && pt_in_game()) {
+				G.mode = GM_PATIENCE;
+				return GAMES_REDRAW;
+			}
+			G.mode = GM_PATIENCE;
+			if (pt_in_game() && !G.pt_armed) {
+				G.pt_armed = 1;
+				return GAMES_REDRAW;
+			}
+			pt_start();
+			return GAMES_REDRAW;
+		}
+		if (G.game == GM_REVERSI) {
+			if (rv_in_game() || G.rv_think)
+				return G.mode == GM_MENU ? (G.mode = GM_REVERSI, GAMES_REDRAW) : 0;
+			G.mode = GM_REVERSI;
+			rv_start();
+			return GAMES_REDRAW;
+		}
 		start(G.game, -1);
 		return GAMES_REDRAW;
 	}
@@ -1506,13 +2211,15 @@ int games_tick(uint32_t ms)
 	}
 	if (G.mode == GM_CHESS)
 		return ch_tick();
+	if (G.mode == GM_REVERSI)
+		return rv_tick();
 	return 0;
 }
 
 int games_awake(void)
 {
 	return (G.mode == GM_NET && G.down && !G.held && G.cell >= 0) ||
-	       (G.mode == GM_CHESS && G.ch_think);
+	       (G.mode == GM_CHESS && G.ch_think) || (G.mode == GM_REVERSI && G.rv_think);
 }
 
 void games_describe(char *out, int cap)
@@ -1532,6 +2239,16 @@ void games_describe(char *out, int cap)
 			 G.ch_status, G.ch_sel, G.ch_think, G.ch_depth, (unsigned)G.ch_nodes, G.ch_score,
 			 G.ch_new_armed ? " armed" : "", G.ch_human == CH_BLACK ? " black" : "",
 			 G.ch_hints, G.ch_hint ? " hint" : G.ch_list ? " list" : "");
+	else if (G.mode == GM_REVERSI)
+		snprintf(out, (size_t)cap, "reversi level=%d moves=%d black=%d white=%d think=%d%s%s",
+			 G.level[GM_REVERSI], rv_moves(), rv_count(RV_BLACK), rv_count(RV_WHITE),
+			 G.rv_think, rv_over() ? " over" : "", G.rv_note == 1 ? " youpass" :
+			 G.rv_note == 2 ? " ipass" : "");
+	else if (G.mode == GM_PATIENCE)
+		snprintf(out, (size_t)cap, "patience draw=%d moves=%d stock=%d waste=%d found=%d sel=%d%s%s",
+			 pt_draw3() ? 3 : 1, pt_moves(), pt_count(PT_STOCK), pt_count(PT_WASTE),
+			 pt_count(PT_FOUND) + pt_count(PT_FOUND + 1) + pt_count(PT_FOUND + 2) +
+			 pt_count(PT_FOUND + 3), G.pt_sel, pt_won() ? " won" : "", G.pt_armed ? " armed" : "");
 	else
 		snprintf(out, (size_t)cap, "games menu");
 }

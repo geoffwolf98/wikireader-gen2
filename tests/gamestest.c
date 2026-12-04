@@ -161,6 +161,23 @@ int main(void)
 		games_touch(GT_DOWN, 60, 100, 0);
 		games_touch(GT_UP, 60, 100, 10);
 		if (G.ch_list) { printf("chess: move list did not close\n"); bad++; }
+		/* timing: the WikiReader's replies are timed */
+		if (!ch_mknown[0] || ch_mknown[1] || !ch_mknown[2] || !ch_mnodes[0]) { printf("chess: move timing\n"); bad++; }
+		/* promotion: a choice; pick the knight (it gives check) */
+		start(GM_CHESS, 0);
+		ch_start();
+		ch_set_fen("8/1P3k2/8/8/8/8/8/4K3 w - - 0 1");
+		ch_refresh();
+		games_touch(GT_DOWN, 1 * SQ + 13, 1 * SQ + 13, 0);
+		games_touch(GT_UP, 1 * SQ + 13, 1 * SQ + 13, 10);
+		games_touch(GT_DOWN, 1 * SQ + 13, 0 * SQ + 13, 20);
+		games_touch(GT_UP, 1 * SQ + 13, 0 * SQ + 13, 30);
+		if (!G.ch_promo || ch_plies() != 0) { printf("chess: no promotion choice\n"); bad++; }
+		games_draw(fb);
+		if (getenv("SHOT3")) { FILE *f = fopen(getenv("SHOT3"), "wb"); fprintf(f, "P4\n256 208\n"); fwrite(fb, 1, sizeof(fb), f); fclose(f); }
+		games_touch(GT_DOWN, PR_X + 2 + 3 * SQ + 13, PR_Y + 30, 40);
+		games_touch(GT_UP, PR_X + 2 + 3 * SQ + 13, PR_Y + 30, 50);
+		if (G.ch_promo || ch_piece(57) != (CH_WHITE | CH_N)) { printf("chess: underpromotion %d\n", ch_piece(57)); bad++; }
 		/* engine against engine through ch_tick until the game ends */
 		start(GM_CHESS, 0);
 		ch_start();
@@ -175,6 +192,109 @@ int main(void)
 			games_tick(0);
 		}
 		if (G.ch_status == CH_PLAYING) { printf("chess: game did not end\n"); bad++; }
+	}
+	/* Reversi through the touch interface */
+	{
+		static uint8_t fb[SCREEN_H * SCREEN_STRIDE];
+		int k, sq;
+		games_open(777);
+		start(GM_REVERSI, 0);
+		games_draw(fb);
+		if (G.rv_nleg != 4) { printf("reversi: %d opening moves\n", G.rv_nleg); bad++; }
+		sq = G.rv_leg[0];
+		games_touch(GT_DOWN, (sq & 7) * SQ + 13, (sq >> 3) * SQ + 13, 0);
+		games_touch(GT_UP, (sq & 7) * SQ + 13, (sq >> 3) * SQ + 13, 10);
+		if (rv_moves() != 1 || G.rv_think != 1) { printf("reversi: move not made\n"); bad++; }
+		games_draw(fb);
+		games_tick(0);
+		if (rv_moves() != 2 || rv_side() != RV_BLACK || G.rv_think) { printf("reversi: no reply\n"); bad++; }
+		/* Undo: back to the start */
+		games_touch(GT_DOWN, PANEL_X + 10, PB_H + 10, 0);
+		games_touch(GT_UP, PANEL_X + 10, PB_H + 10, 10);
+		if (rv_moves() != 0 || rv_count(RV_BLACK) != 2) { printf("reversi: undo %d\n", rv_moves()); bad++; }
+		/* a whole game: you play the first move each time */
+		for (k = 0; k < 200 && !rv_over(); ++k) {
+			games_draw(fb);
+			if (G.rv_think) {
+				games_draw(fb);
+				games_tick(0);
+				continue;
+			}
+			if (!G.rv_nleg) { printf("reversi: your turn with no moves\n"); bad++; break; }
+			sq = G.rv_leg[0];
+			games_touch(GT_DOWN, (sq & 7) * SQ + 13, (sq >> 3) * SQ + 13, 0);
+			games_touch(GT_UP, (sq & 7) * SQ + 13, (sq >> 3) * SQ + 13, 10);
+		}
+		games_draw(fb);
+		if (!rv_over()) { printf("reversi: game did not end\n"); bad++; }
+		if (getenv("SHOT4")) { FILE *f = fopen(getenv("SHOT4"), "wb"); fprintf(f, "P4\n256 208\n"); fwrite(fb, 1, sizeof(fb), f); fclose(f); }
+	}
+	/* Patience through the touch interface */
+	{
+		static uint8_t fb[SCREEN_H * SCREEN_STRIDE];
+		static const uint8_t none[1] = { 0 };
+		uint8_t a[4];
+		int p, ys[52], n;
+#define TAP(x, y) do { games_touch(GT_DOWN, (x), (y), 0); games_touch(GT_UP, (x), (y), 10); } while (0)
+		games_open(4242);
+		start(GM_PATIENCE, 0);
+		games_draw(fb);
+		TAP(18, 20);			/* the stock */
+		if (pt_count(PT_WASTE) != 1 || pt_moves() != 1) { printf("patience: stock\n"); bad++; }
+		TAP(18, 200);			/* Undo */
+		if (pt_count(PT_WASTE) != 0 || pt_moves() != 0) { printf("patience: undo\n"); bad++; }
+		/* set a position: an ace in the waste, a red 8 on column 1, a
+		 * black 7 on column 2 */
+		for (p = 0; p < PT_PILES; ++p)
+			pt_set(p, none, 0, 0);
+		a[0] = 13 + 0;			/* ace of hearts */
+		pt_set(PT_WASTE, a, 1, 0);
+		a[0] = 13 + 7; pt_set(PT_TAB + 1, a, 1, 0);	/* 8 of hearts */
+		a[0] = 26 + 6; pt_set(PT_TAB + 2, a, 1, 0);	/* 7 of clubs */
+		a[0] = 13 + 1; pt_set(PT_TAB + 3, a, 1, 0);	/* 2 of hearts */
+		a[0] = 4; a[1] = 5; pt_set(PT_TAB + 6, a, 2, 1);	/* one face down: no finishing */
+		games_draw(fb);
+		/* the ace: tap, tap again: to a foundation */
+		TAP(PW_X + 10, 20);
+		if (G.pt_sel != PT_WASTE) { printf("patience: waste not picked up\n"); bad++; }
+		TAP(PW_X + 10, 20);
+		if (pt_count(PT_FOUND) != 1 || G.pt_sel != -1) { printf("patience: ace not sent up\n"); bad++; }
+		/* the 7 onto the 8: tap it, tap the column */
+		TAP(PC_X(2) + 16, PC_TAB + 20);
+		TAP(PC_X(1) + 16, PC_TAB + 20);
+		n = pc_layout(1, ys);
+		if (n != 2 || pt_count(PT_TAB + 2) != 0) { printf("patience: 7 not moved (%d)\n", n); bad++; }
+		/* the last move undone */
+		TAP(18, 200);
+		if (pt_count(PT_TAB + 2) != 1) { printf("patience: undo move\n"); bad++; }
+		/* a won game: the two of hearts finishes... set all but the last
+		 * card up, then the win screen and RANDOM for a new deal */
+		for (p = 0; p < PT_PILES; ++p)
+			pt_set(p, none, 0, 0);
+		{
+			uint8_t f[13];
+			int s2, r;
+			for (s2 = 0; s2 < 4; ++s2) {
+				for (r = 0; r < 13; ++r)
+					f[r] = (uint8_t)(s2 * 13 + r);
+				pt_set(PT_FOUND + s2, f, s2 == 3 ? 12 : 13, 0);
+			}
+			f[0] = 3 * 13 + 12;	/* king of diamonds */
+			pt_set(PT_TAB, f, 1, 0);
+		}
+		TAP(PC_X(0) + 16, PC_TAB + 20);
+		TAP(PC_X(0) + 16, PC_TAB + 20);
+		games_draw(fb);
+		if (!pt_won()) { printf("patience: not won\n"); bad++; }
+		if (getenv("SHOT5")) { FILE *f = fopen(getenv("SHOT5"), "wb"); fprintf(f, "P4\n256 208\n"); fwrite(fb, 1, sizeof(fb), f); fclose(f); }
+		games_button(BTN_RANDOM);
+		if (pt_won() || pt_count(PT_STOCK) != 24) { printf("patience: no new deal after a win\n"); bad++; }
+		/* in a game RANDOM needs pressing twice */
+		TAP(18, 20);
+		games_button(BTN_RANDOM);
+		if (!G.pt_armed || pt_moves() != 1) { printf("patience: RANDOM not guarded\n"); bad++; }
+		games_button(BTN_RANDOM);
+		if (pt_moves() != 0) { printf("patience: second RANDOM no deal\n"); bad++; }
 	}
 	printf("%s (mean crossings %d, untangle solved by touch %d/600)\n", bad ? "FAIL" : "ok", crosses / 3000, uwon);
 	return bad != 0;

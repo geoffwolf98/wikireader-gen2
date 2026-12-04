@@ -2267,6 +2267,83 @@ static void key_press(int code)
 	A.need_draw = 1;
 }
 
+/* per cell millivolts against percent, for alkaline cells under a
+ * light load: flat near 1.0 V, full above 1.55 V */
+int battery_percent(int mv)
+{
+	static const int16_t cell[][2] = {
+		{ 1550, 100 }, { 1450, 80 }, { 1350, 55 }, { 1270, 35 },
+		{ 1200, 20 }, { 1150, 10 }, { 1100, 5 }, { 1000, 0 } };
+	int c, i;
+	if (mv <= 0)
+		return -1;
+	c = mv / 3;
+	if (c >= cell[0][0])
+		return 100;
+	for (i = 1; i < (int)(sizeof(cell) / sizeof(cell[0])); ++i)
+		if (c >= cell[i][0])
+			return cell[i][1] + (c - cell[i][0]) * (cell[i - 1][1] - cell[i][1]) /
+			       (cell[i - 1][0] - cell[i][0]);
+	return 0;
+}
+
+/* "42" into o; returns the end (no snprintf on the device) */
+static char *num_text(char *o, int v)
+{
+	char d[12];
+	int k = 0;
+	do {
+		d[k++] = (char)('0' + v % 10);
+		v /= 10;
+	} while (v);
+	while (k)
+		*o++ = d[--k];
+	*o = 0;
+	return o;
+}
+
+static char *str_text(char *o, const char *s)
+{
+	while (*s)
+		*o++ = *s++;
+	*o = 0;
+	return o;
+}
+
+/* the foot of the empty search screen: version, battery, free memory;
+ * a warning in place of them when the battery is low */
+static void draw_status_line(int base)
+{
+	static uint32_t mem_free, mem_ms;
+	static int have_mem;
+	char t[96], *p;
+	int mv = plat_battery_mv(), pct = battery_percent(mv);
+	uint32_t now = plat_ms();
+	if (!have_mem || now - mem_ms > 5000) {
+		mem_free = plat_mem_free();	/* a few allocations: not every frame */
+		mem_ms = now;
+		have_mem = 1;
+	}
+	if (pct >= 0 && pct <= 10) {
+		p = str_text(t, mv < BATTERY_NO_WRITE_MV ? "Battery flat (" : "Battery low (");
+		p = num_text(p, pct);
+		str_text(p, mv < BATTERY_NO_WRITE_MV ? "%): nothing is being saved" :
+			 "%): change the batteries soon");
+		fill(0, base - 10, SCREEN_W, 13, BLACK);
+		text_centre(SCREEN_W / 2, base, FONT_SMALL, t, WHITE);
+		return;
+	}
+	p = str_text(t, "zimwiki " ZW_VERSION);
+	if (pct >= 0) {
+		p = str_text(p, "  \xc2\xb7  Battery ");
+		p = str_text(num_text(p, pct), "%");
+	}
+	p = str_text(p, "  \xc2\xb7  ");
+	size_text(p, mem_free);
+	str_text(p + strlen(p), " free");
+	text_centre(SCREEN_W / 2, base, FONT_SMALL, t, BLACK);
+}
+
 static void draw_search(void)
 {
 	int i, rows = visible_rows(), y;
@@ -2356,11 +2433,9 @@ static void draw_search(void)
 					   A.opt_y + OPT2_DY + 2, wc);
 			}
 		}
-		{
-			/* "zimwiki 1.0.0 · Oct 29 2026" at the foot of the free area */
-			static const char v[] = "zimwiki " ZW_VERSION "  \xc2\xb7  " __DATE__;
-			text_centre(SCREEN_W / 2, (A.kb_visible ? KB_Y : SCREEN_H) - 4, FONT_SMALL, v, BLACK);
-		}
+		/* "zimwiki 1.0.66 · Battery 80% · 23.4 MB free" at the foot of the
+		 * free area */
+		draw_status_line((A.kb_visible ? KB_Y : SCREEN_H) - 4);
 	} else {
 		A.opt_y = 0;
 		for (i = 0; i < rows && i < A.nrows; ++i) {

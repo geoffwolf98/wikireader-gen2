@@ -33,6 +33,10 @@
 #define MATE_NEAR   (MATE - 200)
 
 static uint8_t bd[128];
+/* 1 where a move from the square at (king + d) can uncover the king:
+ * d along a rank, file or diagonal (index d + 119) */
+static uint8_t aligned[240];
+
 static uint32_t z1[16][128], z2[16][128];
 static int side, castle, ep, half, ksq[2];
 static uint32_t h1, h2;
@@ -163,6 +167,8 @@ static void pst_init(void)
 	}
 }
 
+static void atk_init(void);
+
 static uint32_t zrng = 0x9e3779b9u;
 static uint32_t zrand(void)
 {
@@ -200,6 +206,15 @@ void ch_init(void)
 	castle_mask[0x77] = 15 & ~4;	/* h8 */
 	castle_mask[0x70] = 15 & ~8;	/* a8 */
 	pst_init();
+	atk_init();
+	{
+		int d, k;
+		for (d = 0; d < 8; ++d) {
+			int step = king_d[d];
+			for (k = 1; k < 8; ++k)
+				aligned[step * k + 119] = 1;
+		}
+	}
 	inited = 1;
 }
 
@@ -315,46 +330,51 @@ int ch_side(void)
 /* ------------------------------------------------------------------ */
 /* attacks and moves */
 
-/* is square s attacked by colour by? */
+/* attacks by table: for each 0x88 offset (target - attacker + 119),
+ * which piece kinds can attack along it (bit 1 << type; white pawns
+ * bit 0, black pawns bit 7) and the step to walk for sliders */
+static uint8_t atk_bits[240];
+static int8_t atk_step[240];
+
+static void atk_init(void)
+{
+	int d, k;
+	atk_bits[15 + 119] |= 1;		/* a white pawn takes up a file */
+	atk_bits[17 + 119] |= 1;
+	atk_bits[-15 + 119] |= 0x80;		/* a black pawn down */
+	atk_bits[-17 + 119] |= 0x80;
+	for (d = 0; d < 8; ++d) {
+		atk_bits[knight_d[d] + 119] |= 1 << CH_N;
+		atk_bits[king_d[d] + 119] |= 1 << CH_K;
+	}
+	for (d = 0; d < 4; ++d)
+		for (k = 1; k < 8; ++k) {
+			atk_bits[bishop_d[d] * k + 119] |= (1 << CH_B) | (1 << CH_Q);
+			atk_step[bishop_d[d] * k + 119] = bishop_d[d];
+			atk_bits[rook_d[d] * k + 119] |= (1 << CH_R) | (1 << CH_Q);
+			atk_step[rook_d[d] * k + 119] = rook_d[d];
+		}
+}
+
+/* is square s attacked by colour by?  Each of its pieces is tried
+ * against the table; a slider's ray is walked only when it lines up */
 static int attacked(int s, int by)
 {
-	int i, t, p;
-	if (by == WHITE) {
-		t = s - 15;
-		if (!OFF(t) && bd[t] == (WHITE | CH_P)) return 1;
-		t = s - 17;
-		if (!OFF(t) && bd[t] == (WHITE | CH_P)) return 1;
-	} else {
-		t = s + 15;
-		if (!OFF(t) && bd[t] == (BLACK | CH_P)) return 1;
-		t = s + 17;
-		if (!OFF(t) && bd[t] == (BLACK | CH_P)) return 1;
-	}
-	for (i = 0; i < 8; ++i) {
-		t = s + knight_d[i];
-		if (!OFF(t) && bd[t] == (by | CH_N)) return 1;
-		t = s + king_d[i];
-		if (!OFF(t) && bd[t] == (by | CH_K)) return 1;
-	}
-	for (i = 0; i < 4; ++i) {
-		t = s + bishop_d[i];
-		while (!OFF(t)) {
-			p = bd[t];
-			if (p) {
-				if (p == (by | CH_B) || p == (by | CH_Q)) return 1;
-				break;
-			}
-			t += bishop_d[i];
+	const uint8_t *pl = plist[KIDX(by)];
+	int k, n = pn[KIDX(by)];
+	for (k = 0; k < n; ++k) {
+		int f = pl[k], p = bd[f], t = CH_TYPE(p), d = s - f + 119, bit;
+		bit = t == CH_P ? (by == WHITE ? 1 : 0x80) : 1 << t;
+		if (!(atk_bits[d] & bit))
+			continue;
+		if (t == CH_B || t == CH_R || t == CH_Q) {
+			int st = atk_step[d], q = f + st;
+			while (q != s && !bd[q])
+				q += st;
+			if (q != s)
+				continue;
 		}
-		t = s + rook_d[i];
-		while (!OFF(t)) {
-			p = bd[t];
-			if (p) {
-				if (p == (by | CH_R) || p == (by | CH_Q)) return 1;
-				break;
-			}
-			t += rook_d[i];
-		}
+		return 1;
 	}
 	return 0;
 }
@@ -481,11 +501,22 @@ static int gen(uint32_t *ml, int caps_only)
 #define TAKE(s) do { int pp_ = bd[s]; h1 ^= z1[pp_][s]; h2 ^= z2[pp_][s]; lift(s); } while (0)
 
 /* make a pseudo-legal move; returns 0 (and leaves it unmade) if it
- * leaves the mover's king attacked */
+ * leaves the mover's king attacked.  chk: the mover is in check now
+ * (1 when not known).  Only a king move, en passant, a move out of
+ * check or a move off the king's lines can do that: the rest skip the
+ * test */
+static int make_c(uint32_t m, int chk);
+
 static int make(uint32_t m)
+{
+	return make_c(m, 1);
+}
+
+static int make_c(uint32_t m, int chk)
 {
 	int f = M_FROM(m), t = M_TO(m), fl = M_FLAGS(m), pr = M_PROMO(m);
 	int p = bd[f], us = side;
+	int test = chk || CH_TYPE(p) == CH_K || (fl & F_EP) || aligned[f - ksq[KIDX(us)] + 119];
 	undo_t *u = &hist[nhist++];
 	u->m = m;
 	u->h1 = h1;
@@ -528,7 +559,7 @@ static int make(uint32_t m)
 		h1 ^= ze1[ep & 7];
 		h2 ^= ze2[ep & 7];
 	}
-	if (attacked(ksq[KIDX(us)], side))
+	if (test && attacked(ksq[KIDX(us)], side))
 		return 0;
 	return 1;
 }
@@ -564,9 +595,9 @@ static void unmake(void)
 static int legal88(uint32_t *out)
 {
 	uint32_t ml[CH_MAX_MOVES];
-	int n = gen(ml, 0), i, k = 0;
+	int n = gen(ml, 0), i, k = 0, chk = in_check();
 	for (i = 0; i < n; ++i) {
-		if (make(ml[i]))
+		if (make_c(ml[i], chk))
 			out[k++] = ml[i];
 		unmake();
 	}
@@ -627,12 +658,13 @@ ch_move_t ch_history(int i)
 uint32_t ch_perft(int depth)
 {
 	uint32_t ml[CH_MAX_MOVES], c = 0;
-	int n, i;
+	int n, i, chk;
 	if (!depth)
 		return 1;
 	n = gen(ml, 0);
+	chk = in_check();
 	for (i = 0; i < n; ++i) {
-		if (make(ml[i]))
+		if (make_c(ml[i], chk))
 			c += depth == 1 ? 1 : ch_perft(depth - 1);
 		unmake();
 	}
@@ -925,7 +957,7 @@ static int score_move(uint32_t m, uint32_t ttm, int ply)
 static int qsearch(int alpha, int beta, int ply)
 {
 	uint32_t ml[CH_MAX_MOVES];
-	int ms[CH_MAX_MOVES], n, i, stand;
+	int ms[CH_MAX_MOVES], n, i, stand, chk;
 	nodes++;
 	if (!(nodes & 1023))
 		check_stop();
@@ -939,12 +971,15 @@ static int qsearch(int alpha, int beta, int ply)
 	if (ply >= MAX_PLY - 1)
 		return stand;
 	n = gen(ml, 1);
+	if (!n)
+		return alpha;
+	chk = in_check();
 	for (i = 0; i < n; ++i)
 		ms[i] = score_move(ml[i], 0, MAX_PLY);
 	for (i = 0; i < n; ++i) {
 		int v;
 		pick(ml, ms, n, i);
-		if (!make(ml[i])) {
+		if (!make_c(ml[i], chk)) {
 			unmake();
 			continue;
 		}
@@ -999,7 +1034,7 @@ static int search(int depth, int alpha, int beta, int ply)
 	for (i = 0; i < n; ++i) {
 		int v;
 		pick(ml, ms, n, i);
-		if (!make(ml[i])) {
+		if (!make_c(ml[i], chk)) {
 			unmake();
 			continue;
 		}

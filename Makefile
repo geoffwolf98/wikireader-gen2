@@ -18,13 +18,13 @@ WEBP_LIBS := $(shell pkg-config --libs libwebp 2>/dev/null)
 ifneq ($(WEBP_LIBS),)
 $(BUILD)/tools/pictures.o: CFLAGS += -DZW_HAVE_WEBP $(shell pkg-config --cflags libwebp)
 endif
-APP   := src/app.c src/games.c src/chess.c src/library.c src/map.c src/blockdev.c src/fat.c src/html.c \
+APP   := src/app.c src/games.c src/chess.c src/reversi.c src/patience.c src/library.c src/map.c src/blockdev.c src/fat.c src/html.c \
          src/layout.c src/font.c src/gfx.c src/tex.c src/calc.c fonts/fonts.c
 
 obj = $(patsubst %.c,$(BUILD)/%.o,$(1))
 
 TOOLS := $(BUILD)/zimprep $(BUILD)/zimcat
-TESTS := $(BUILD)/idxtest $(BUILD)/fattest $(BUILD)/textest $(BUILD)/calctest $(BUILD)/gamestest $(BUILD)/chesstest $(BUILD)/slimcheck
+TESTS := $(BUILD)/idxtest $(BUILD)/fattest $(BUILD)/textest $(BUILD)/calctest $(BUILD)/gamestest $(BUILD)/chesstest $(BUILD)/reversitest $(BUILD)/patiencetest $(BUILD)/slimcheck
 SIMS  := $(BUILD)/zimwiki-headless
 ifneq ($(SDL_LIBS),)
 SIMS  += $(BUILD)/zimwiki-sdl
@@ -45,10 +45,16 @@ $(BUILD)/textest: $(call obj,tests/textest.c src/tex.c)
 $(BUILD)/calctest: $(call obj,tests/calctest.c src/calc.c)
 	$(CC) -o $@ $^ -lm
 
-$(BUILD)/gamestest: $(call obj,tests/gamestest.c src/chess.c src/gfx.c src/font.c fonts/fonts.c)
+$(BUILD)/gamestest: $(call obj,tests/gamestest.c src/chess.c src/reversi.c src/patience.c src/gfx.c src/font.c fonts/fonts.c)
 	$(CC) -o $@ $^ -lm
 
 $(BUILD)/chesstest: $(call obj,tests/chesstest.c src/chess.c)
+	$(CC) -o $@ $^
+
+$(BUILD)/reversitest: $(call obj,tests/reversitest.c src/reversi.c)
+	$(CC) -o $@ $^
+
+$(BUILD)/patiencetest: $(call obj,tests/patiencetest.c src/patience.c)
 	$(CC) -o $@ $^
 
 $(BUILD)/fattest: $(call obj,tests/fattest.c src/fat.c src/blockdev.c host/hostio.c)

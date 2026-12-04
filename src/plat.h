@@ -50,4 +50,16 @@ void plat_power_off(void);
 /* long work in progress: lets the device's watchdog know (no-op on PC) */
 void plat_keepalive(void);
 
+/* the battery: millivolts across the three cells, -1 if not known */
+int plat_battery_mv(void);
+/* the largest block that can be allocated now, in bytes */
+uint32_t plat_mem_free(void);
+
+/* below this the batteries are nearly flat: nothing is written to the
+ * card (a write cut off as they die can spoil the card).  3 x 1.10 V */
+#define BATTERY_NO_WRITE_MV 3300
+/* the battery as a rough percentage from its voltage (alkaline cells:
+ * rechargeable ones read low), -1 if not known */
+int battery_percent(int mv);
+
 #endif
